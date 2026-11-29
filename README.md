@@ -1,6 +1,6 @@
 # ATerm
 
-面向传统 BBS 的 Telnet / SSH 终端客户端，用 Rust 编写。纯 Rust 图形界面（egui/eframe，OpenGL 渲染），单文件 exe，无需安装运行时，不依赖 Qt。
+面向传统 BBS 的 Telnet / SSH 终端客户端，用 Rust 编写。纯 Rust 图形界面（egui/eframe，OpenGL 渲染），单文件 exe。
 
 A classic Telnet/SSH terminal client for traditional BBS, written in Rust.
 
