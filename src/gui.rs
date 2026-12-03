@@ -132,6 +132,8 @@ pub struct App {
     hover_img_scale: f32,
     /// 上一帧图片预览窗的矩形（NONE = 未显示）
     img_tip_rect: Rect,
+    /// 本次按键处理中关闭了标签（关闭后不能再把取出的标签写回）
+    tab_closed: bool,
 }
 
 use crate::config::Proxy;
@@ -191,6 +193,7 @@ impl App {
             hover_pos: Pos2::ZERO,
             hover_img_scale: 1.0,
             img_tip_rect: Rect::NOTHING,
+            tab_closed: false,
         };
         app.tray = create_tray();
         app.tabs.push(Tab::new(
@@ -814,8 +817,9 @@ impl App {
                 if resp.clicked() {
                     self.active = i;
                 }
+                let welcome = self.is_welcome(i);
                 resp.context_menu(|ui| {
-                    if ui.button("关闭标签").clicked() {
+                    if !welcome && ui.button("关闭标签").clicked() {
                         close_idx = Some(i);
                         ui.close();
                     }
@@ -1455,10 +1459,28 @@ impl App {
         self.active = self.tabs.len() - 1;
     }
 
+    /// 本地欢迎页（无连接、无站点地址）：不可关闭。
+    fn is_welcome(&self, i: usize) -> bool {
+        self.tabs
+            .get(i)
+            .map(|t| is_welcome_tab(t.conn.is_none(), &t.site.host))
+            .unwrap_or(false)
+    }
+
     pub fn close_tab(&mut self, i: usize) {
-        if i >= self.tabs.len() {
+        let Some(t) = self.tabs.get(i) else { return };
+        let welcome = is_welcome_tab(t.conn.is_none(), &t.site.host);
+        self.close_tab_at(i, welcome);
+    }
+
+    /// 关闭标签；`welcome` 由调用方按**真实标签**判定。
+    /// 按键路径下 self.tabs[idx] 只是临时占位（无连接无地址），
+    /// 不能用它判断欢迎页，否则所有标签都会被当成欢迎页而关不掉。
+    fn close_tab_at(&mut self, i: usize, welcome: bool) {
+        if i >= self.tabs.len() || welcome {
             return;
         }
+        self.tab_closed = true;
         if let Some(c) = &self.tabs[i].conn {
             c.send(Cmd::Close);
         }
@@ -1625,6 +1647,9 @@ impl App {
         let mut tab = std::mem::replace(&mut self.tabs[idx], Tab::new(Site::default(), None, self.cfg.font_size, String::new()));
         let conn = tab.conn.clone();
         let mut used = false;
+        // 关闭标签后 self.tabs 已变（末尾会补欢迎页），
+        // 不能再把取出的旧标签写回，否则会覆盖欢迎页或复活已关闭的连接。
+        self.tab_closed = false;
 
         for ev in events {
             match ev {
@@ -1636,6 +1661,9 @@ impl App {
                 } => {
                     if self.on_key(ctx, &mut tab, conn.as_ref(), *key, *modifiers) {
                         used = true;
+                    }
+                    if self.tab_closed {
+                        break;
                     }
                 }
                 egui::Event::Text(s) => {
@@ -1850,7 +1878,9 @@ impl App {
                 _ => {}
             }
         }
-        self.tabs[idx] = tab;
+        if !self.tab_closed && idx < self.tabs.len() {
+            self.tabs[idx] = tab;
+        }
         if used {
             ctx.input_mut(|i| i.events.clear());
         }
@@ -1935,7 +1965,9 @@ impl App {
                 }
                 K::W => {
                     if m.shift {
-                        self.close_tab(self.active);
+                        // 用取出的真实标签判断欢迎页（列表里此刻是占位）
+                        let welcome = is_welcome_tab(tab.conn.is_none(), &tab.site.host);
+                        self.close_tab_at(self.active, welcome);
                         return true;
                     }
                 }
@@ -2702,6 +2734,11 @@ impl App {
     }
 }
 
+/// 欢迎页判定：没有连接且没有站点地址的本地页，不允许关闭。
+pub fn is_welcome_tab(no_conn: bool, host: &str) -> bool {
+    no_conn && host.is_empty()
+}
+
 /// 图片预览的基准显示框（缩放倍数 1.0 时的最大外框）。
 fn img_box_bounds(natural: Vec2) -> (f32, f32) {
     let _ = natural;
@@ -3107,6 +3144,17 @@ pub fn xterm256(i: u8) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_tab_not_closable() {
+        // 无连接、无地址 = 欢迎页，关不掉
+        assert!(is_welcome_tab(true, ""));
+        // 断开的连接标签仍可关闭
+        assert!(!is_welcome_tab(true, "bbs.newsmth.net"));
+        // 有连接的标签可关闭
+        assert!(!is_welcome_tab(false, ""));
+        assert!(!is_welcome_tab(false, "bbs.newsmth.net"));
+    }
 
     #[test]
     fn crop_single_line() {
