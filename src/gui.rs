@@ -89,6 +89,10 @@ pub struct App {
     pub selected_site: Option<usize>,
     /// 站点编辑器打开时的原始名称（用于判断更新/新增）
     pub edit_original_name: Option<String>,
+    /// 从站点编辑进入代理编辑时的返回目标（None = 从设置进入）
+    pub proxy_return: Option<Dlg>,
+    /// 站点编辑关闭后的返回界面（从地址簿打开则回地址簿）
+    pub site_return: Dlg,
     /// 宏匹配缓冲：最近输入的字节，用于匹配多字节触发序列
     macro_buf: Vec<u8>,
     /// 缓冲最后更新时刻（超时则原样发出，避免按键被挂住）
@@ -170,6 +174,8 @@ impl App {
             show_group_input: false,
             selected_site: None,
             edit_original_name: None,
+            proxy_return: None,
+            site_return: Dlg::None,
             macro_buf: Vec::new(),
             macro_buf_at: 0.0,
             trigger_armed: None,
@@ -1526,6 +1532,22 @@ impl App {
         self.status_line = "已发起重连".into();
     }
 
+    /// 删除代理，并把站点/活动会话里的下标引用一起重排，避免指向别的代理。
+    pub fn remove_proxy(&mut self, i: usize) {
+        if i >= self.cfg.proxies.len() {
+            return;
+        }
+        let name = self.cfg.proxies.remove(i).name;
+        for s in self.cfg.sites.iter_mut() {
+            s.proxy = shift_proxy_ref(s.proxy, i);
+        }
+        for t in self.tabs.iter_mut() {
+            t.site.proxy = shift_proxy_ref(t.site.proxy, i);
+        }
+        self.save_cfg();
+        self.status_line = format!("已删除代理：{name}");
+    }
+
     pub fn save_cfg(&mut self) {
         self.status_line = match config::save(&self.cfg) {
             Ok(()) => format!("配置已保存：{}", self.cfg_path_shown),
@@ -2734,6 +2756,15 @@ impl App {
     }
 }
 
+/// 删除第 removed 个代理后，引用下标的重排：命中者置空，靠后者前移。
+pub fn shift_proxy_ref(cur: Option<usize>, removed: usize) -> Option<usize> {
+    match cur {
+        Some(x) if x == removed => None,
+        Some(x) if x > removed => Some(x - 1),
+        other => other,
+    }
+}
+
 /// 欢迎页判定：没有连接且没有站点地址的本地页，不允许关闭。
 pub fn is_welcome_tab(no_conn: bool, host: &str) -> bool {
     no_conn && host.is_empty()
@@ -3144,6 +3175,18 @@ pub fn xterm256(i: u8) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_ref_shift_after_remove() {
+        // 删除下标 1：命中者置空，靠后者前移，靠前者不动
+        assert_eq!(shift_proxy_ref(Some(1), 1), None);
+        assert_eq!(shift_proxy_ref(Some(2), 1), Some(1));
+        assert_eq!(shift_proxy_ref(Some(0), 1), Some(0));
+        assert_eq!(shift_proxy_ref(None, 1), None);
+        // 删除首个
+        assert_eq!(shift_proxy_ref(Some(0), 0), None);
+        assert_eq!(shift_proxy_ref(Some(3), 0), Some(2));
+    }
 
     #[test]
     fn welcome_tab_not_closable() {

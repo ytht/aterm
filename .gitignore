@@ -25,3 +25,6 @@ config.json
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# WorkBuddy 本地记忆与配置（机器私有，不随源码上传）
+.workbuddy/

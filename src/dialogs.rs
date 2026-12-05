@@ -29,6 +29,11 @@ pub enum Dlg {
 
 /// 由界面菜单调用：把某个站点载入编辑器。idx 为 cfg.sites 中的下标。
 pub fn edit_site(app: &mut App, site: Site, idx: Option<usize>) {
+    // 记住来源：从地址簿打开就回地址簿；其它入口（标签右键）关闭后回终端
+    app.site_return = match app.dlg {
+        Dlg::AddressBook => Dlg::AddressBook,
+        _ => Dlg::None,
+    };
     app.edit_original_name = Some(site.name.clone());
     app.draft_site = site;
     app.dlg = match idx {
@@ -197,6 +202,8 @@ fn address_book(ctx: &egui::Context, app: &mut App) {
     if !open {
         app.dlg = Dlg::None;
     } else if let Some(i) = to_edit {
+        // 从地址簿进入站点编辑：取消/关闭后回到地址簿
+        app.site_return = Dlg::AddressBook;
         app.dlg = Dlg::Site(i);
     } else if let Some(s) = to_connect {
         // connect_site 可能弹出 SSH 认证框（dlg=SshAuth），此处不能再覆盖关闭
@@ -211,6 +218,8 @@ fn site_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
     let mut ok = false;
     let mut cancel = false;
     let mut del = false;
+    let mut new_proxy = false;
+    let mut del_proxy: Option<usize> = None;
     let title = if idx.is_some() { "编辑站点" } else { "新建站点" };
 
     egui::Window::new(title)
@@ -322,8 +331,22 @@ fn site_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
                                 ui.selectable_value(&mut s.proxy, Some(i), n);
                             }
                         });
-                    if ui.button("＋ 新建代理").clicked() {
+                    if ui.button("＋ 增加代理").clicked() {
                         app.draft_proxy = Proxy::default();
+                        // 记住返回目标：保存/取消后回到本站点编辑窗，草稿不丢
+                        app.proxy_return = Some(match idx {
+                            Some(i) => Dlg::Site(i),
+                            None => Dlg::SiteNew,
+                        });
+                        new_proxy = true;
+                    }
+                    let sel = s.proxy;
+                    if ui
+                        .add_enabled(sel.is_some(), egui::Button::new("－ 删除代理"))
+                        .on_hover_text("删除当前选中的代理（未选中时不可用）")
+                        .clicked()
+                    {
+                        del_proxy = sel;
                     }
                 });
                 ui.end_row();
@@ -427,6 +450,16 @@ fn site_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
             });
         });
 
+    if let Some(i) = del_proxy {
+        // 网格已结束，此处可安全改动 app：删除代理并重排引用
+        app.remove_proxy(i);
+        app.draft_site.proxy = None;
+    }
+    if new_proxy {
+        // 切到代理编辑窗；站点草稿与原始名称保留，保存代理后回来继续编辑
+        app.dlg = Dlg::ProxyNew;
+        return;
+    }
     if ok {
         let draft = app.draft_site.clone();
         // 分组不存在则先创建
@@ -465,7 +498,7 @@ fn site_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
         app.dlg = Dlg::AddressBook;
     } else if cancel || !open {
         app.edit_original_name = None;
-        app.dlg = Dlg::None;
+        app.dlg = app.site_return;
     }
     // 否则保持当前 dlg，窗口持续显示
 }
@@ -535,14 +568,28 @@ fn proxy_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
         });
 
     if ok {
-        match idx {
-            Some(i) => app.cfg.proxies[i] = app.draft_proxy.clone(),
-            None => app.cfg.proxies.push(app.draft_proxy.clone()),
-        }
+        let saved_idx = match idx {
+            Some(i) => {
+                app.cfg.proxies[i] = app.draft_proxy.clone();
+                Some(i)
+            }
+            None => {
+                app.cfg.proxies.push(app.draft_proxy.clone());
+                Some(app.cfg.proxies.len().saturating_sub(1))
+            }
+        };
         app.save_cfg();
-        app.dlg = Dlg::Settings;
+        let back = app.proxy_return.take();
+        // 从站点编辑进来的：回去并直接选中刚保存的代理
+        if back.is_some()
+            && let Some(i) = saved_idx
+        {
+            app.draft_site.proxy = Some(i);
+        }
+        app.dlg = back.unwrap_or(Dlg::Settings);
     } else if cancel || !open {
-        app.dlg = Dlg::Settings;
+        let back = app.proxy_return.take();
+        app.dlg = back.unwrap_or(Dlg::Settings);
     } else if test {
         let p = app.draft_proxy.clone();
         let msg = match std::net::ToSocketAddrs::to_socket_addrs(&(p.host.as_str(), p.port)) {
@@ -723,14 +770,7 @@ fn settings(ctx: &egui::Context, app: &mut App) {
                                     edit_proxy = Some(i);
                                 }
                                 if ui.small_button("删除").clicked() {
-                                    app.cfg.proxies.remove(i);
-                                    for s in app.cfg.sites.iter_mut() {
-                                        match s.proxy {
-                                            Some(x) if x == i => s.proxy = None,
-                                            Some(x) if x > i => s.proxy = Some(x - 1),
-                                            _ => {}
-                                        }
-                                    }
+                                    app.remove_proxy(i);
                                 }
                             });
                         }
