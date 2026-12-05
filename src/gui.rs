@@ -138,6 +138,8 @@ pub struct App {
     img_tip_rect: Rect,
     /// 本次按键处理中关闭了标签（关闭后不能再把取出的标签写回）
     tab_closed: bool,
+    /// 后台更新检查状态机（纯内存计时，每次启动重置）
+    pub update: crate::update::UpdateChecker,
 }
 
 use crate::config::Proxy;
@@ -200,6 +202,7 @@ impl App {
             hover_img_scale: 1.0,
             img_tip_rect: Rect::NOTHING,
             tab_closed: false,
+            update: crate::update::UpdateChecker::new(),
         };
         app.tray = create_tray();
         app.tabs.push(Tab::new(
@@ -423,6 +426,11 @@ impl App {
 
     fn tick(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // 后台静默检查更新（30 分钟后首次）；发现新版本时仅在空闲弹窗，不打断用户操作
+        self.update.tick(&ctx, &self.rt);
+        if self.dlg == Dlg::None && self.props_tab.is_none() && self.update.should_prompt() {
+            self.dlg = Dlg::Update;
+        }
         // 窗口最大化 → 字号自动 20、立刻生效；还原 → 恢复最大化前字号
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         if maximized != self.was_maximized {

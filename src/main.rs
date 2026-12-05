@@ -10,6 +10,7 @@ mod imgprev;
 mod net;
 mod term;
 mod uao;
+mod update;
 mod zhconv;
 
 use eframe::NativeOptions;

@@ -25,6 +25,8 @@ pub enum Dlg {
     ProxyNew,
     /// SSH 连接前询问用户名/密码
     SshAuth,
+    /// 发现新版本，询问是否下载
+    Update,
 }
 
 /// 由界面菜单调用：把某个站点载入编辑器。idx 为 cfg.sites 中的下标。
@@ -52,6 +54,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
         Dlg::Proxy(i) => proxy_editor(ctx, app, Some(i)),
         Dlg::ProxyNew => proxy_editor(ctx, app, None),
         Dlg::SshAuth => ssh_auth(ctx, app),
+        Dlg::Update => update_prompt(ctx, app),
     }
 }
 
@@ -703,6 +706,55 @@ fn ssh_auth(ctx: &egui::Context, app: &mut App) {
         app.ssh_pass.clear();
         app.dlg = Dlg::None;
         app.status_line = "已放弃 SSH 连接".into();
+    }
+}
+
+// ------------------------------------------------------------ 更新提示
+
+/// 发现新版本时的询问框：是→默认浏览器打开 exe 直链；否→168 小时后再提醒。
+fn update_prompt(ctx: &egui::Context, app: &mut App) {
+    let Some(rel) = app.update.pending().cloned() else {
+        app.dlg = Dlg::None;
+        return;
+    };
+    let mut open = true;
+    let mut yes = false;
+    let mut no = false;
+
+    egui::Window::new("发现新版本")
+        .id(Id::new("dlg_update"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("ℹ");
+                    ui.strong(format!("ATerm 有新版本：v{}", rel.version));
+                });
+                ui.add_space(4.0);
+                ui.label(format!("当前版本：v{}", env!("CARGO_PKG_VERSION")));
+                ui.label("是否现在打开浏览器下载？");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("下载最新版").clicked() {
+                        yes = true;
+                    }
+                    if ui.button("暂不下载").clicked() {
+                        no = true;
+                    }
+                });
+            });
+        });
+
+    if yes {
+        let _ = crate::gui::open_external(&rel.url);
+        app.update.accept();
+        app.dlg = Dlg::None;
+    } else if no || !open {
+        app.update.decline();
+        app.dlg = Dlg::None;
     }
 }
 
