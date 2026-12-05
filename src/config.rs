@@ -793,10 +793,38 @@ pub fn encode_macro(src: &str, enc: CharEncoding) -> Vec<u8> {
     out
 }
 
+/// 单字符编码到目标编码。Big5 目标下若 encoding_rs 无法表示某字（会回退成
+/// `&#NNNNN;` 数字引用），改查 UAO 2.50 反查表补 Big5 双字节码。
+/// 这样 PTT（UAO 解码）能正确显示简繁映射后的字，而不是字面量 `&#29234;`。
+fn encode_one(c: char, to: CharEncoding, buf: &mut [u8; 4]) -> Vec<u8> {
+    let (b, _, _) = codec_for(to).encode(c.encode_utf8(buf));
+    let out = b.into_owned();
+    // encoding_rs 的不可编码回退固定为 &#<十进制>; 且以 & 开头；Big5 多字节首字节 >=0x81，
+    // 单字符正常编码不会以 & 开头，故该判断不会误伤合法编码。
+    if to == CharEncoding::Big5
+        && out.starts_with(b"&#")
+        && out.ends_with(b";")
+    {
+        if let Some(pair) = crate::uao::encode_char(c) {
+            return vec![pair[0], pair[1]];
+        }
+    }
+    out
+}
+
 /// 输入内码转换：把输入文本先按 from 内码解码为 Unicode，再按站点编码 to 编码。
 /// ASCII 与控制字节原样保留；无法按 from 解码的片段按 Unicode 直通（兼容直接键入中文）。
 pub fn convert_input(text: &str, from: CharEncoding, to: CharEncoding) -> Vec<u8> {
     if from == to {
+        // Big5 站点直接键入中文（未开内码转换）同样需要 UAO 兜底，避免数字引用。
+        if to == CharEncoding::Big5 {
+            let mut out = Vec::with_capacity(text.len());
+            let mut buf = [0u8; 4];
+            for c in text.chars() {
+                out.extend_from_slice(&encode_one(c, to, &mut buf));
+            }
+            return out;
+        }
         let (b, _, _) = codec_for(to).encode(text);
         return b.into_owned();
     }
@@ -804,16 +832,17 @@ pub fn convert_input(text: &str, from: CharEncoding, to: CharEncoding) -> Vec<u8
     // 简繁逐字映射（目标字符集缺字时避免编码成 HTML 数字引用），再按目标编码送出。
     // GBK/Big5 内码字节几乎必然不是合法 UTF-8，不会误入此分支。
     if std::str::from_utf8(text.as_bytes()).is_ok() {
-        let mapped: String = text
-            .chars()
-            .map(|c| match (from, to) {
+        let mut out = Vec::with_capacity(text.len());
+        let mut buf = [0u8; 4];
+        for c in text.chars() {
+            let c = match (from, to) {
                 (CharEncoding::Gbk, CharEncoding::Big5) => crate::zhconv::s2t(c),
                 (CharEncoding::Big5, CharEncoding::Gbk) => crate::zhconv::t2s(c),
                 _ => c,
-            })
-            .collect();
-        let (b, _, _) = codec_for(to).encode(&mapped);
-        return b.into_owned();
+            };
+            out.extend_from_slice(&encode_one(c, to, &mut buf));
+        }
+        return out;
     }
     // 内码字节串：ASCII 原样，双字节按源内码解码再转目标编码；
     // 解不出的字节按目标编码直通（兜底，不丢输入）。
@@ -839,8 +868,7 @@ pub fn convert_input(text: &str, from: CharEncoding, to: CharEncoding) -> Vec<u8
                     _ => c,
                 };
                 let mut buf = [0u8; 4];
-                let (e, _, _) = dst.encode(c.encode_utf8(&mut buf));
-                out.extend_from_slice(&e);
+                out.extend_from_slice(&encode_one(c, to, &mut buf));
                 i += 2;
                 continue;
             }
@@ -998,6 +1026,23 @@ mod tests {
         let got5 = convert_input("\u{83EF}\u{590F}", CharEncoding::Big5, CharEncoding::Gbk);
         let (txt5, _, err5) = encoding_rs::GBK.decode(&got5);
         assert!(!err5 && txt5 == hx);
+    }
+
+    #[test]
+    fn input_conv_uao_fallback() {
+        // 回归：为 → s2t 得 爲(U+7232)，WHATWG Big5 无码，须走 UAO 补码而非输出 &#29234;
+        let got = convert_input("\u{4E3A}", CharEncoding::Gbk, CharEncoding::Big5);
+        assert_eq!(got, vec![0xFA, 0x64], "应为 UAO 码 0xFA64，不是 &#29234;");
+        let (txt, _, err) = encoding_rs::BIG5.decode(&got);
+        assert!(err || txt != "\u{7232}", "WHATWG 解码不等于 爲 属预期");
+        // UAO  Decoder 解回 爲
+        assert_eq!(crate::uao::UaoDecoder::new().feed(&got), "\u{7232}");
+        // 整句：我们为国家 → s2t 逐字，编码失败的字走 UAO，不出现字面量 &# 
+        let got2 = convert_input("\u{6211}\u{4EEC}\u{4E3A}\u{56FD}\u{5BB6}", CharEncoding::Gbk, CharEncoding::Big5);
+        let s = String::from_utf8_lossy(&got2);
+        assert!(!s.contains("&#"), "不得出现 HTML 数字引用: {}", s);
+        // 数字引用不误伤：键入含 & 的 ASCII 原文照常
+        assert_eq!(convert_input("a&b", CharEncoding::Gbk, CharEncoding::Big5), b"a&b");
     }
 
     #[test]
