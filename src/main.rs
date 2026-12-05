@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod crypt;
 mod dialogs;
 mod geoip;
 mod gui;

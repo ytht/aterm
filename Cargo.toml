@@ -28,6 +28,8 @@ image = { version = "0.25", default-features = false, features = [
     "png", "ico", "jpeg", "gif", "bmp", "webp",
 ] }
 encoding_rs = "0.8"
+# 配置密码加密：与 russh 共用 ring，无新增编译依赖
+ring = "0.17"
 unicode-width = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

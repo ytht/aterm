@@ -92,6 +92,8 @@ pub struct Proxy {
     /// 是否使用用户名/密码认证（FTERM 的 sockshasauth）。
     pub auth: bool,
     pub user: String,
+    /// 加密存储；serde 层自动加解密，业务代码看到的始终是明文。
+    #[serde(serialize_with = "crate::crypt::ser_pass", deserialize_with = "crate::crypt::de_pass")]
     pub pass: String,
 }
 
@@ -117,6 +119,8 @@ pub struct AutoLogin {
     pub user: String,
     /// 第二个提示符片段，例如 "Password:" 或 "密码"。
     pub pass_prompt: String,
+    /// 加密存储；serde 层自动加解密，业务代码看到的始终是明文。
+    #[serde(serialize_with = "crate::crypt::ser_pass", deserialize_with = "crate::crypt::de_pass")]
     pub pass: String,
     /// 登录后额外发送的一行命令（留空则不发）。
     pub after: String,
@@ -255,8 +259,14 @@ impl Default for ColorScheme {
     }
 }
 
+/// 配置文件格式版本号。1 = 引入密码加密与版本字段。
+pub const CONFIG_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    /// 配置格式版本，缺省视为 0（旧版明文配置）。
+    #[serde(default)]
+    pub version: u32,
     #[serde(default)]
     pub sites: Vec<Site>,
     /// 分组名列表（可含暂无站点的空分组）；"" 代表未分组，不在此列表中。
@@ -290,6 +300,7 @@ fn default_font_size() -> f32 {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            version: CONFIG_VERSION,
             sites: vec![
                 Site {
                     name: "水木社区".into(),
@@ -527,18 +538,43 @@ pub fn load() -> Settings {
         }
     }
     // 清理：旧版遗留的无用字段（scrollback / font_family）检测到时立即保存移除
-    let obsolete = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| {
-            v.as_object()
-                .map(|o| o.contains_key("scrollback") || o.contains_key("font_family"))
-        })
+    let raw = std::fs::read_to_string(&path).ok();
+    let json = raw.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+    let obsolete = json
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .map(|o| o.contains_key("scrollback") || o.contains_key("font_family"))
         .unwrap_or(false);
-    if migrated || obsolete {
+    // 迁移：旧版明文密码（无 enc: 前缀）或缺失版本号 → 重写为密文并写入版本号。
+    // 注意检查的是磁盘原文，因为反序列化后字段已是明文。
+    let plaintext_pass = json.as_ref().map(has_plaintext_pass).unwrap_or(false);
+    let version_old = json
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0)
+        < CONFIG_VERSION as u64;
+    if migrated || obsolete || plaintext_pass || version_old {
+        s.version = CONFIG_VERSION;
         let _ = save(&s);
     }
     s
+}
+
+/// 递归检测 JSON 中是否有未加密的 pass 字段（值为非空且不以 enc: 开头）。
+fn has_plaintext_pass(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(map) => map.iter().any(|(k, val)| {
+            if k == "pass" {
+                if let Some(s) = val.as_str() {
+                    return !s.is_empty() && !crate::crypt::is_encrypted(s);
+                }
+            }
+            has_plaintext_pass(val)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(has_plaintext_pass),
+        _ => false,
+    }
 }
 
 pub fn save(s: &Settings) -> std::io::Result<()> {
@@ -1020,5 +1056,31 @@ mod tests {
         let s: Settings = serde_json::from_str(json).unwrap();
         assert_eq!(s.sites[0].termtype, "vt100");
         assert_eq!(s.sites[0].keepalive_sec, 60);
+    }
+
+    #[test]
+    fn password_encrypted_in_json_and_version_written() {
+        let mut s = Settings::default();
+        s.sites[0].autologin.pass = "MyPass123".into();
+        s.proxies[0].pass = "proxySecret".into();
+        let txt = serde_json::to_string(&s).unwrap();
+        // 磁盘上不能出现明文密码，且带版本号
+        assert!(!txt.contains("MyPass123"));
+        assert!(!txt.contains("proxySecret"));
+        assert!(txt.contains("enc:"));
+        assert!(txt.contains("\"version\":1"));
+        // 读回还原明文
+        let back: Settings = serde_json::from_str(&txt).unwrap();
+        assert_eq!(back.sites[0].autologin.pass, "MyPass123");
+        assert_eq!(back.proxies[0].pass, "proxySecret");
+        assert_eq!(back.version, CONFIG_VERSION);
+    }
+
+    #[test]
+    fn legacy_plaintext_password_still_readable() {
+        let json = r#"{"sites":[{"name":"a","host":"b","port":23,"proto":"Telnet","cols":80,"rows":24,"encoding":"Gbk","autologin":{"enabled":true,"user_prompt":"","user":"","pass_prompt":"","pass":"oldpass","after":"","post_connect":""}}],"proxies":[]}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.sites[0].autologin.pass, "oldpass");
+        assert_eq!(s.version, 0);
     }
 }

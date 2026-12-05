@@ -388,6 +388,7 @@ dependencies = [
  "image",
  "maxminddb",
  "muda",
+ "ring",
  "russh",
  "serde",
  "serde_json",

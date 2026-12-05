@@ -226,7 +226,8 @@ fn site_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
         .id(Id::new("dlg_site"))
         .open(&mut open)
         .collapsible(false)
-        .default_pos([180.0, 120.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
             let s = &mut app.draft_site;
             egui::Grid::new("sitegrid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -516,7 +517,8 @@ fn proxy_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
         .id(Id::new("dlg_proxy"))
         .open(&mut open)
         .collapsible(false)
-        .default_pos([240.0, 160.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
             let p = &mut app.draft_proxy;
             egui::Grid::new("proxygrid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
