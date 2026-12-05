@@ -8,6 +8,7 @@ mod gui;
 mod imgprev;
 mod net;
 mod term;
+mod uao;
 mod zhconv;
 
 use eframe::NativeOptions;

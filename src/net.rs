@@ -773,10 +773,11 @@ pub fn decode_gbk(enc: &'static encoding_rs::Encoding, bytes: &[u8]) -> String {
     cow.into_owned()
 }
 
-/// 供测试使用的增量解码器。
+/// 增量解码器：Big5 走 UAO 2.50 表（PTT 实际字集），其余走 encoding_rs。
 pub struct ChunkDecoder {
     dec: encoding_rs::Decoder,
     carry: Vec<u8>,
+    uao: Option<crate::uao::UaoDecoder>,
 }
 
 impl ChunkDecoder {
@@ -784,11 +785,19 @@ impl ChunkDecoder {
         ChunkDecoder {
             dec: codec_for(enc).new_decoder(),
             carry: Vec::new(),
+            uao: if enc == CharEncoding::Big5 {
+                Some(crate::uao::UaoDecoder::new())
+            } else {
+                None
+            },
         }
     }
 
     /// 增量解码：内部保留半个多字节字符，返回已可安全输出的文本。
     pub fn feed(&mut self, bytes: &[u8]) -> String {
+        if let Some(uao) = &mut self.uao {
+            return uao.feed(bytes);
+        }
         let mut src = std::mem::take(&mut self.carry);
         src.extend_from_slice(bytes);
         let mut buf = vec![0u8; src.len() * 3 + 16];
@@ -821,6 +830,9 @@ impl ChunkDecoder {
 
     /// 流结束时强制收尾。
     pub fn finish(&mut self) -> String {
+        if let Some(uao) = &mut self.uao {
+            return uao.finish();
+        }
         let src = std::mem::take(&mut self.carry);
         let mut buf = vec![0u8; src.len() * 3 + 16];
         let (_res, _r, w, _e) = self.dec.decode_to_utf8(&src, &mut buf, true);
