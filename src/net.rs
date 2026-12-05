@@ -773,6 +773,64 @@ pub fn decode_gbk(enc: &'static encoding_rs::Encoding, bytes: &[u8]) -> String {
     cow.into_owned()
 }
 
+/// 静默剥离 Telnet IAC 协商字节（不回协商）。
+/// 部分 BBS 的 SSH 通道开头也会吐 IAC（如枫林 `ff fb 01 ff fb 03` = WILL ECHO/SGA），
+/// 若不剥离会被 UTF-8 解码成 U+FFFD 菱形问号。Telnet 路径已有 on_data 处理，
+/// SSH 路径用这个带跨帧状态的剥离器。
+#[derive(Default)]
+pub struct IacStripper {
+    /// 跨帧状态：0=普通；255=见 IAC 待命令；250=SB 子选项内；
+    /// 251=SB 内见 IAC 待判 SE；252=待丢三元组的选项码
+    state: u8,
+}
+
+impl IacStripper {
+    pub fn new() -> Self {
+        Self { state: 0 }
+    }
+
+    /// 喂入原始字节，返回剥离 IAC 后可直接解码的文本字节。
+    pub fn feed(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        for &b in data {
+            match self.state {
+                0 => {
+                    if b == 255 {
+                        self.state = 255;
+                    } else {
+                        out.push(b);
+                    }
+                }
+                255 => {
+                    // IAC 后：SB 进子选项；IAC IAC 是字面 0xFF；
+                    // WILL/WONT/DO/DONT(251..254) 等选项码；其余双字节命令丢弃
+                    self.state = match b {
+                        250 => 250,
+                        255 => {
+                            out.push(255);
+                            0
+                        }
+                        251..=254 => 252,
+                        _ => 0,
+                    };
+                }
+                252 => self.state = 0, // 丢弃 WILL/DO 等的选项码
+                250 => {
+                    if b == 255 {
+                        self.state = 251;
+                    }
+                }
+                251 => {
+                    // SB 内 IAC 后：240=SE 结束；255=字面量；其余忽略
+                    self.state = if b == 240 { 0 } else { 250 };
+                }
+                _ => self.state = 0,
+            }
+        }
+        out
+    }
+}
+
 /// 增量解码器：Big5 走 UAO 2.50 表（PTT 实际字集），其余走 encoding_rs。
 pub struct ChunkDecoder {
     dec: encoding_rs::Decoder,
@@ -963,6 +1021,7 @@ async fn ssh_run(
     }
 
     let mut dec = ChunkDecoder::new(site.encoding);
+    let mut iac_strip = IacStripper::new();
     let mut keep = tokio::time::interval(Duration::from_secs(
         site.keepalive_sec.max(15) as u64,
     ));
@@ -986,11 +1045,13 @@ async fn ssh_run(
                 match maybe {
                     None => return Ok(()),
                     Some(russh::ChannelMsg::Data { ref data }) => {
-                        let text = dec.feed(data);
+                        let clean = iac_strip.feed(data);
+                        let text = dec.feed(&clean);
                         push_text(&term, &text, &site, &mtx);
                     }
                     Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
-                        let text = dec.feed(data);
+                        let clean = iac_strip.feed(data);
+                        let text = dec.feed(&clean);
                         push_text(&term, &text, &site, &mtx);
                     }
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
@@ -1176,5 +1237,35 @@ mod tests {
         let a = d.feed(&raw[..2]);
         let b = d.feed(&raw[2..]);
         assert_eq!(format!("{a}{b}"), "水木");
+    }
+
+    #[test]
+    fn iac_stripper_fenglin_ssh_banner() {
+        // 回归：枫林 SSH 通道开头 ff fb 01 ff fb 03（IAC WILL ECHO/SGA）
+        // 若不剥离，UTF-8 解码出 4 个 U+FFFD 菱形问号
+        let mut s = IacStripper::new();
+        let raw = b"\xff\xfb\x01\xff\xfb\x03\x1b[24;0H\rChoose charset";
+        let clean = s.feed(raw);
+        assert_eq!(clean, b"\x1b[24;0H\rChoose charset");
+        // 剥完再解码，无替换符
+        let mut d = ChunkDecoder::new(CharEncoding::Utf8);
+        let text = d.feed(&clean);
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(text.contains("Choose charset"));
+    }
+
+    #[test]
+    fn iac_stripper_across_frames_and_special_cases() {
+        let mut s = IacStripper::new();
+        // IAC 三元组跨帧
+        assert_eq!(s.feed(b"A\xff\xfb"), b"A");
+        assert_eq!(s.feed(b"\x01B"), b"B");
+        // IAC IAC = 字面 0xFF
+        assert_eq!(s.feed(b"\xff\xffX"), b"\xffX");
+        // SB 子选项内的内容整段丢弃，直到 IAC SE
+        assert_eq!(s.feed(b"C\xff\xfa\x18\x01"), b"C");
+        assert_eq!(s.feed(b"garbage\xff\xf0D"), b"D");
+        // DO/WONT 等三元组也丢
+        assert_eq!(s.feed(b"\xff\xfd\x1f\xff\xfc\x01E"), b"E");
     }
 }

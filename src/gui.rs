@@ -1446,16 +1446,20 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// SSH 连接前是否需要弹窗询问凭据：未勾自动登录，或勾了但没有可用用户名
+    /// （站点未存且 host 未写 user@）。Telnet 永远不需要（连上后再交互输入）。
+    fn ssh_needs_credentials(site: &Site) -> bool {
+        site.proto == config::Protocol::Ssh
+            && (!site.autologin.enabled
+                || (site.autologin.user.trim().is_empty() && !site.host.contains('@')))
+    }
+
     pub fn connect_site(&mut self, site: Site) {
         if site.host.trim().is_empty() {
             self.status_line = "站点主机为空，无法连接".into();
             return;
         }
-        // SSH 地址不带用户名（host 无 user@ 且自动登录未填）→ 先弹窗询问凭据
-        if site.proto == config::Protocol::Ssh
-            && site.autologin.user.trim().is_empty()
-            && !site.host.contains('@')
-        {
+        if Self::ssh_needs_credentials(&site) {
             self.ssh_user = String::new();
             self.ssh_pass = String::new();
             self.ssh_pending = Some(site);
@@ -3183,6 +3187,36 @@ pub fn xterm256(i: u8) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_needs_credentials_respects_autologin_enabled() {
+        // 未勾自动登录：即使填了用户名密码，也要每次弹窗问凭据
+        let mut s = Site::default();
+        s.proto = config::Protocol::Ssh;
+        s.host = "bbs.example.com".into();
+        s.autologin.enabled = false;
+        s.autologin.user = "saved".into();
+        s.autologin.pass = "secret".into();
+        assert!(App::ssh_needs_credentials(&s), "未勾 enabled 必须弹窗");
+
+        // 勾了且有用户名：用存的凭据静默认证，不弹窗
+        s.autologin.enabled = true;
+        assert!(!App::ssh_needs_credentials(&s));
+
+        // 勾了但无用户名、host 也无 user@：弹窗
+        s.autologin.user.clear();
+        assert!(App::ssh_needs_credentials(&s));
+
+        // host 写成 user@host：不弹窗（net.rs 会解析 user）
+        s.host = "someone@bbs.example.com".into();
+        assert!(!App::ssh_needs_credentials(&s));
+
+        // Telnet 永不弹窗
+        s.proto = config::Protocol::Telnet;
+        s.autologin.enabled = false;
+        s.host = "bbs.example.com".into();
+        assert!(!App::ssh_needs_credentials(&s));
+    }
 
     #[test]
     fn proxy_ref_shift_after_remove() {
