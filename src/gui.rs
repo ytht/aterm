@@ -148,6 +148,14 @@ impl App {
     pub fn new(ctx: egui::Context, rt: SpawnCtx) -> App {
         let cfg = config::load();
         let cfg_path_shown = config::config_path().display().to_string();
+        // 更新检查的代理：取第一个代理；未设置则用内置 socks5 127.0.0.1:7890
+        let update_proxy = cfg.proxies.first().map(|p| crate::update::ProxyInfo {
+            host: p.host.clone(),
+            port: p.port,
+            auth: p.auth,
+            user: p.user.clone(),
+            pass: p.pass.clone(),
+        });
         let mut app = App {
             cfg,
             cfg_path_shown,
@@ -202,7 +210,9 @@ impl App {
             hover_img_scale: 1.0,
             img_tip_rect: Rect::NOTHING,
             tab_closed: false,
-            update: crate::update::UpdateChecker::new(),
+            update: crate::update::UpdateChecker::with_proxy(
+                update_proxy.unwrap_or_default(),
+            ),
         };
         app.tray = create_tray();
         app.tabs.push(Tab::new(
