@@ -298,14 +298,12 @@ impl Term {
     }
 
     fn blank_line(&self) -> Line {
+        // 滚动/插入产生的新行用终端默认属性：不能继承当前 pen。
+        // BBS 常在末行用蓝底画状态条，若继承会让滚动新行变成蓝色空行（光标闪在上面）。
         vec![
             Cell {
                 ch: ' ',
-                attr: Attr {
-                    fg: self.pen.fg,
-                    bg: self.pen.bg,
-                    flags: 0,
-                },
+                attr: Attr::default(),
                 wide: false,
                 cont: false,
             };
@@ -545,8 +543,32 @@ impl Term {
         i % 8 == 0
     }
 
+    /// 末行是否为 BBS 状态栏：整行带非默认背景色（蓝底反显是常见形态）。
+    /// 枫林等 BBS 不设 DECSTBM，靠 `ESC[24;0H ESC[K` 把末行当固定状态栏，
+    /// 逐行滚动正文时若把状态栏一起上移，就会在正文里留下重复的蓝色条。
+    fn bottom_is_status_line(&self) -> bool {
+        if self.on_alt || self.margin_top != 0 {
+            return false;
+        }
+        let Some(row) = self.lines.get(self.margin_bot) else {
+            return false;
+        };
+        !row.is_empty() && row.iter().all(|c| c.attr.bg != Color::Pallet(0))
+    }
+
     fn scroll_up(&mut self, n: usize) {
         for _ in 0..n {
+            if self.bottom_is_status_line() {
+                // 状态栏固定在末行：正文区 0..margin_bot-1 上移一行并补空行，
+                // 末行状态栏保持原位、且不进回滚历史（否则会残留/重复在正文里）。
+                for r in 0..self.margin_bot.saturating_sub(1) {
+                    self.lines[r] = self.lines[r + 1].clone();
+                }
+                if self.margin_bot > 0 {
+                    self.lines[self.margin_bot - 1] = self.blank_line();
+                }
+                continue;
+            }
             if self.margin_top == 0 && !self.on_alt {
                 let gone = self.lines.remove(0);
                 self.scrollback.push(Arc::new(gone));
@@ -1333,6 +1355,47 @@ mod tests {
             snap += 1;
         }
         std::fs::write(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("replay.txt"), out).unwrap();
+    }
+
+    /// BBS 状态条用蓝底(44)画在末行，正文滚动后新行必须是默认黑底——
+    /// 不能继承状态条的蓝底（否则屏幕底部多出一条蓝色空行、光标在上面闪）。
+    #[test]
+    fn scroll_new_line_ignores_current_bg() {
+        let mut t = mk();
+        // 先把屏幕填满到最后一行
+        for i in 0..23 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        // 末行画蓝底状态条（SGR 44 = 蓝底），不重置属性
+        t.feed(b"\x1b[44m\x1b[24;1HSTATUS");
+        assert_eq!(t.lines[23][0].attr.bg, Color::Pallet(4));
+        // 服务器继续输出：换行触发末行 scroll_up（先重置颜色，干净地观察新行属性）
+        t.feed(b"\r\n\x1b[0m");
+        // 新插入的末行应是默认属性，不能是蓝色
+        let attr = t.lines[23][0].attr;
+        assert_eq!(attr, Attr::default(), "滚动产生的新行继承了状态条背景 {attr:?}");
+    }
+
+    /// 复现枫林帖子翻页：正文占 1-23 行、状态条固定在第 24 行（整行蓝底），
+    /// 每按一次 ↓ 正文上移一行。状态条不应被上移残留到正文里。
+    #[test]
+    fn status_line_not_duplicated_on_scroll() {
+        let mut t = mk();
+        // 填满 23 行正文，末行留给状态条
+        for i in 0..23 {
+            t.feed(format!("body{i}\r\n").as_bytes());
+        }
+        // 末行画整行蓝底状态条（枫林用 ESC[1;44;33m + ESC[24;0H + ESC[K）
+        t.feed(b"\x1b[44m\x1b[24;0H\x1b[KSTATUS-1");
+        assert_eq!(row_text(&t, 23), "STATUS-1");
+        assert!(t.bottom_is_status_line());
+        // 服务器逐行滚动正文：输出一行触发末行 scroll_up
+        t.feed(b"\r\n");
+        for r in 0..23 {
+            assert!(!row_text(&t, r).contains("STATUS"), "第 {r} 行残留了旧状态条");
+        }
+        // 状态栏仍固定在末行
+        assert_eq!(row_text(&t, 23), "STATUS-1");
     }
 
     #[test]
