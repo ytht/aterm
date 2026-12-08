@@ -8,6 +8,7 @@
 
 use crate::config::{self, CharEncoding, InputConv, Macro, Proxy, Protocol, Site};
 use crate::gui::App;
+use crate::update::ManualState;
 use egui::Id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,8 @@ pub enum Dlg {
     SshAuth,
     /// 发现新版本，询问是否下载
     Update,
+    /// 手动检查更新的结果反馈（检查中 / 已是最新 / 网络失败）
+    UpdateCheck,
 }
 
 /// 由界面菜单调用：把某个站点载入编辑器。idx 为 cfg.sites 中的下标。
@@ -55,6 +58,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
         Dlg::ProxyNew => proxy_editor(ctx, app, None),
         Dlg::SshAuth => ssh_auth(ctx, app),
         Dlg::Update => update_prompt(ctx, app),
+        Dlg::UpdateCheck => update_check(ctx, app),
     }
 }
 
@@ -754,6 +758,68 @@ fn update_prompt(ctx: &egui::Context, app: &mut App) {
         app.dlg = Dlg::None;
     } else if no || !open {
         app.update.decline();
+        app.dlg = Dlg::None;
+    }
+}
+
+/// 关于窗口「检查更新」的结果反馈：检查中 / 已是最新 / 网络失败。
+/// 发现新版本时转入标准「发现新版本」对话框，复用下载/暂不下载逻辑。
+fn update_check(ctx: &egui::Context, app: &mut App) {
+    // 发现新版本：交给标准提示框
+    if matches!(app.update.manual_state(), ManualState::Found(_)) {
+        app.update.manual_to_prompt();
+        app.dlg = Dlg::Update;
+        return;
+    }
+
+    let mut open = true;
+    let mut ok = false;
+    egui::Window::new("检查更新")
+        .id(Id::new("dlg_update_check"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                match app.update.manual_state() {
+                    ManualState::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("正在检查最新版本…");
+                        });
+                    }
+                    ManualState::UpToDate => {
+                        ui.horizontal(|ui| {
+                            ui.label("✅");
+                            ui.strong("当前已经是最新版本");
+                        });
+                        ui.add_space(4.0);
+                        ui.label(format!("版本：v{}", env!("CARGO_PKG_VERSION")));
+                    }
+                    ManualState::Failed => {
+                        ui.horizontal(|ui| {
+                            ui.label("⚠");
+                            ui.strong("无法连接 GitHub");
+                        });
+                        ui.add_space(4.0);
+                        ui.label("请检查网络连接后重试。");
+                    }
+                    ManualState::Idle | ManualState::Found(_) => {}
+                }
+                // 检查中不允许手动关闭；有结果后才显示「确定」
+                if !matches!(app.update.manual_state(), ManualState::Checking) {
+                    ui.add_space(8.0);
+                    if ui.button("确定").clicked() {
+                        ok = true;
+                    }
+                }
+            });
+        });
+
+    // 检查中：忽略点 X（下一帧 open 重置为 true，窗口保留）；结果出来后才允许关闭
+    if (ok || !open) && !matches!(app.update.manual_state(), ManualState::Checking) {
+        app.update.reset_manual();
         app.dlg = Dlg::None;
     }
 }

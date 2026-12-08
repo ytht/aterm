@@ -28,3 +28,10 @@ Desktop.ini
 
 # WorkBuddy 本地记忆与配置（机器私有，不随源码上传）
 .workbuddy/
+
+# 本地生成的记忆 / 会话摘要 / 项目摘要（不随源码上传）
+*记忆*.md
+*摘要*.md
+
+# 任意层级中包含 memory 的文件或目录（字符类显式覆盖大小写，不依赖 core.ignorecase）
+*[mM][eE][mM][oO][rR][yY]*

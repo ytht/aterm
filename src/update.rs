@@ -61,10 +61,24 @@ enum CheckResult {
 
 pub type Slot = Arc<Mutex<Option<CheckResult>>>;
 
+/// 手动检查（关于窗口「检查更新」按钮）的 UI 状态。
+/// 与后台自动检查隔离：手动检查必须把三种结果都明确反馈给用户。
+#[derive(Debug, Clone)]
+pub enum ManualState {
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+    Found(Release),
+}
+
 /// 状态机。只在 UI 线程访问，无需加锁。
 pub struct UpdateChecker {
     phase: Phase,
     slot: Slot,
+    /// 手动检查结果通道（与后台自动检查的 slot 分离）。
+    manual_slot: Slot,
+    manual_state: ManualState,
     /// 代理参数（App 从站点设置注入；未设置时用内置默认）。
     proxy: ProxyInfo,
 }
@@ -102,12 +116,24 @@ impl UpdateChecker {
         UpdateChecker {
             phase: Phase::Waiting(Instant::now() + d, false),
             slot: Arc::new(Mutex::new(None)),
+            manual_slot: Arc::new(Mutex::new(None)),
+            manual_state: ManualState::Idle,
             proxy,
         }
     }
 
     /// 每帧调用：推进状态机（只收结果与到点发检查，不直接弹窗）。
     pub fn tick(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle) {
+        // 收手动检查结果（独立于后台自动检查）
+        let manual = self.manual_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(r) = manual {
+            self.manual_state = match r {
+                CheckResult::UpToDate => ManualState::UpToDate,
+                CheckResult::Failed { .. } => ManualState::Failed,
+                CheckResult::Found(rel) => ManualState::Found(rel),
+            };
+        }
+
         // 1) 先收后台结果
         let result = self.slot.lock().ok().and_then(|mut g| g.take());
         if let Some(r) = result {
@@ -140,6 +166,33 @@ impl UpdateChecker {
 
     }
 
+    /// 关于窗口点「检查更新」：立即发起一次直连检查，结果走手动通道。
+    /// 每次点击都会覆盖上一次结果。
+    pub fn check_manual(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle) {
+        if let Ok(mut g) = self.manual_slot.lock() {
+            *g = None;
+        }
+        self.manual_state = ManualState::Checking;
+        spawn_check(ctx, rt, self.manual_slot.clone(), false, self.proxy.clone());
+    }
+
+    /// 手动检查当前状态（对话框绘制用）。
+    pub fn manual_state(&self) -> &ManualState {
+        &self.manual_state
+    }
+
+    /// 手动检查发现新版本：转入标准提示态，复用「发现新版本」对话框的下载/暂不下载逻辑。
+    pub fn manual_to_prompt(&mut self) {
+        if let ManualState::Found(rel) = std::mem::replace(&mut self.manual_state, ManualState::Idle) {
+            self.phase = Phase::Prompt(rel);
+        }
+    }
+
+    /// 关闭手动检查对话框：回到空闲。
+    pub fn reset_manual(&mut self) {
+        self.manual_state = ManualState::Idle;
+    }
+
     /// 当前有版本待用户确认（UI 在空闲时打开提示框）。
     pub fn should_prompt(&self) -> bool {
         matches!(self.phase, Phase::Prompt(_))
@@ -169,6 +222,8 @@ impl UpdateChecker {
         UpdateChecker {
             phase: Phase::Prompt(rel),
             slot: Arc::new(Mutex::new(None)),
+            manual_slot: Arc::new(Mutex::new(None)),
+            manual_state: ManualState::Idle,
             proxy: ProxyInfo::default(),
         }
     }
@@ -447,5 +502,43 @@ mod tests {
         assert_eq!(p.host, "127.0.0.1");
         assert_eq!(p.port, 7890);
         assert!(!p.auth && p.user.is_empty() && p.pass.is_empty());
+    }
+
+    /// 手动检查三态：成功且有新版 → Found；成功且已最新 → UpToDate；失败 → Failed。
+    #[test]
+    fn manual_check_result_mapping() {
+        let ctx = egui::Context::default();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rel = Release { version: "9.9.9".into(), url: "https://x/y.exe".into() };
+
+        let mut c = UpdateChecker::new();
+        *c.manual_slot.lock().unwrap() = Some(CheckResult::Found(rel.clone()));
+        c.tick(&ctx, rt.handle());
+        assert!(matches!(c.manual_state(), ManualState::Found(r) if r.version == "9.9.9"));
+
+        let mut c = UpdateChecker::new();
+        *c.manual_slot.lock().unwrap() = Some(CheckResult::UpToDate);
+        c.tick(&ctx, rt.handle());
+        assert!(matches!(c.manual_state(), ManualState::UpToDate));
+
+        let mut c = UpdateChecker::new();
+        *c.manual_slot.lock().unwrap() = Some(CheckResult::Failed { via_proxy: false });
+        c.tick(&ctx, rt.handle());
+        assert!(matches!(c.manual_state(), ManualState::Failed));
+    }
+
+    /// 手动检查发现新版后转标准提示态，可被 pending() 读取并走下载流程。
+    #[test]
+    fn manual_found_transfers_to_prompt() {
+        let mut c = UpdateChecker::new();
+        c.manual_state = ManualState::Found(Release {
+            version: "0.5.0".into(),
+            url: "https://x/y.exe".into(),
+        });
+        assert!(!c.should_prompt());
+        c.manual_to_prompt();
+        assert!(c.should_prompt());
+        assert_eq!(c.pending().unwrap().version, "0.5.0");
+        assert!(matches!(c.manual_state(), ManualState::Idle));
     }
 }

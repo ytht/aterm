@@ -1324,6 +1324,7 @@ impl App {
     /// 关于窗口：版本号与程序信息
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
+        let mut check_clicked = false;
         egui::Window::new("关于 ATerm")
             .open(&mut open)
             .collapsible(false)
@@ -1334,8 +1335,17 @@ impl App {
                 ui.label("ATerm - AI 写的 Term");
                 ui.label(format!("版本：{}", env!("CARGO_PKG_VERSION")));
                 ui.hyperlink_to("GitHub：https://github.com/ytht/aterm", "https://github.com/ytht/aterm");
+                ui.add_space(6.0);
+                if ui.button("检查更新").clicked() {
+                    check_clicked = true;
+                }
                 ui.add_space(4.0);
             });
+        if check_clicked {
+            self.update.check_manual(ctx, &self.rt);
+            open = false; // 关闭「关于」窗口，交给检查结果框
+            self.dlg = Dlg::UpdateCheck;
+        }
         self.show_about = open;
     }
 
