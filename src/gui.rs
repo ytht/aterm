@@ -101,6 +101,10 @@ pub struct App {
     pub trigger_armed: Option<usize>,
     /// 关于窗口是否显示
     pub show_about: bool,
+    /// ANSI 复制开关：开=复制时保留颜色/属性 Esc 序列，关=普通纯文本（仅本次运行有效）
+    pub ansi_copy: bool,
+    /// ANSI 粘贴开关：开=去掉 bracketed paste 包裹让 Esc 序列被站点当作颜色码，关=普通粘贴
+    pub ansi_paste: bool,
     /// SSH 认证弹窗：待连接站点（确认后注入凭据再连接）
     pub ssh_pending: Option<Site>,
     /// SSH 认证弹窗草稿
@@ -190,6 +194,8 @@ impl App {
             macro_buf_at: 0.0,
             trigger_armed: None,
             show_about: false,
+            ansi_copy: false,
+            ansi_paste: false,
             ssh_pending: None,
             ssh_user: String::new(),
             ssh_pass: String::new(),
@@ -805,6 +811,32 @@ impl App {
             if ui.button("关于").clicked() {
                 self.show_about = true;
             }
+            // 右侧两个 toggle：默认普通模式，按下切到 ANSI 模式
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .toggle_value(&mut self.ansi_paste, "彩色粘贴")
+                    .on_hover_text("ANSI粘贴")
+                    .clicked()
+                {
+                    self.status_line = if self.ansi_paste {
+                        "已开启 ANSI 粘贴：Esc 序列将原样发送".into()
+                    } else {
+                        "已切回普通粘贴".into()
+                    };
+                }
+                if ui
+                    .toggle_value(&mut self.ansi_copy, "彩色复制")
+                    .on_hover_text("ANSI复制")
+                    .clicked()
+                {
+                    self.status_line = if self.ansi_copy {
+                        "已开启 ANSI 复制：复制内容将保留颜色码".into()
+                    } else {
+                        "已切回普通复制".into()
+                    };
+                }
+            });
         });
     }
 
@@ -1246,7 +1278,7 @@ impl App {
             }
             2 => {
                 if let (Some(c), Some(txt), Some(s)) = (conn, clip, site) {
-                    paste(&c, &txt, &s);
+                    paste(&c, &txt, &s, self.ansi_paste);
                 }
             }
             3 => {
@@ -1686,8 +1718,12 @@ impl App {
         }
         let conn = tab.conn.as_ref()?;
         let t = conn.term.lock().ok()?;
-        let raw = t.doc_text(a.0, b.0 + 1);
-        let out = crop_rect(&raw, a, b);
+        let out = if self.ansi_copy {
+            t.ansi_text(a, b)
+        } else {
+            let raw = t.doc_text(a.0, b.0 + 1);
+            crop_rect(&raw, a, b)
+        };
         if out.is_empty() { None } else { Some(out) }
     }
 
@@ -1754,7 +1790,7 @@ impl App {
                 egui::Event::Paste(text) => {
                     // 仅来自 Shift+Insert / 右键菜单 / 专用粘贴键
                     if let Some(c) = &conn {
-                        paste(c, text, &tab.site);
+                        paste(c, text, &tab.site, self.ansi_paste);
                         used = true;
                     }
                 }
@@ -1947,7 +1983,11 @@ impl App {
         }
         let conn = tab.conn.as_ref()?;
         let t = conn.term.lock().ok()?;
-        let s = crop_rect(&t.doc_text(a.0, b.0 + 1), a, b);
+        let s = if self.ansi_copy {
+            t.ansi_text(a, b)
+        } else {
+            crop_rect(&t.doc_text(a.0, b.0 + 1), a, b)
+        };
         if s.is_empty() { None } else { Some(s) }
     }
 
@@ -1993,7 +2033,7 @@ impl App {
                 if let Ok(mut cb) = arboard::Clipboard::new()
                     && let Ok(txt) = cb.get_text()
                 {
-                    paste(c, &txt.replace("\r\n", "\n"), &tab.site);
+                    paste(c, &txt.replace("\r\n", "\n"), &tab.site, self.ansi_paste);
                 }
             }
             return true;
@@ -3144,7 +3184,30 @@ fn open_via_association(target: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn paste(conn: &Conn, text: &str, site: &Site) {
+/// 是否对本次粘贴加 bracketed paste 包裹。
+/// 彩色粘贴(ansi)去掉包裹：Esc 已按双次发送，交由站点编辑器解释为字面 Esc 颜色码。
+/// 普通粘贴沿用站点声明的 bracket_paste 状态。
+fn paste_bracketed(ansi: bool, site_bracket: bool) -> bool {
+    !ansi && site_bracket
+}
+
+/// 把字节流里每个 Esc(0x1B) 翻倍，模拟在 BBS 编辑器里连按两次 Esc 输入一个字面 Esc 字符。
+/// 水木等站点把单个 Esc 当按键转义前缀吞掉；翻倍后编辑器才当作字面 Esc 写进文章，
+/// ESC[1;31m 之类的颜色码才能存下（发帖后渲染成彩色）。非 ASCII 字节不含 0x1B，安全。
+fn double_esc(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(b);
+        if b == 0x1b {
+            out.push(0x1b);
+        }
+    }
+    out
+}
+
+/// 粘贴文本到远端。ansi=true 时把每个 Esc 翻倍后裸发（去包裹），让站点编辑器的
+/// "连按两次 Esc 输入字面 Esc"机制把颜色码写进文章（发帖/编辑场景下保留颜色）。
+pub fn paste(conn: &Conn, text: &str, site: &Site, ansi: bool) {
     let bytes: Vec<u8> = match site.input_conv.source() {
         Some(from) => config::convert_input(text, from, site.encoding),
         None => {
@@ -3152,11 +3215,13 @@ pub fn paste(conn: &Conn, text: &str, site: &Site) {
             b.into_owned()
         }
     };
-    let bracketed = conn
+    let bytes = if ansi { double_esc(&bytes) } else { bytes };
+    let site_bracket = conn
         .term
         .lock()
         .map(|t| t.bracket_paste)
         .unwrap_or(false);
+    let bracketed = paste_bracketed(ansi, site_bracket);
     let mut out = Vec::with_capacity(bytes.len() + 12);
     if bracketed {
         out.extend_from_slice(b"\x1b[200~");
@@ -3207,6 +3272,28 @@ pub fn xterm256(i: u8) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_bracketed_skips_wrap_for_ansi() {
+        // 彩色粘贴去掉包裹（无论站点是否声明），让 Esc 序列作为颜色码处理
+        assert!(!paste_bracketed(true, false));
+        assert!(!paste_bracketed(true, true));
+        // 普通粘贴只在站点声明了 bracket_paste 时包裹
+        assert!(!paste_bracketed(false, false));
+        assert!(paste_bracketed(false, true));
+    }
+
+    #[test]
+    fn double_esc_doubles_only_escape_bytes() {
+        // ESC[1;31m水木社区ESC[m 里两个 Esc 各翻倍，中文 UTF-8 字节不受影响
+        let input = b"\x1b[1;31m\xe6\xb0\xb4\x1b[m".to_vec();
+        let out = double_esc(&input);
+        assert_eq!(out, b"\x1b\x1b[1;31m\xe6\xb0\xb4\x1b\x1b[m");
+        // 无 Esc 的文本原样
+        assert_eq!(double_esc(b"plain text"), b"plain text");
+        // 连续 Esc 各自翻倍
+        assert_eq!(double_esc(b"\x1b\x1b"), b"\x1b\x1b\x1b\x1b");
+    }
 
     #[test]
     fn ssh_needs_credentials_respects_autologin_enabled() {

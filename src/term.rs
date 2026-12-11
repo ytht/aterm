@@ -42,6 +42,44 @@ impl Color {
     }
 }
 
+/// 把单元格属性转成一条"绝对" SGR 序列写到 out。
+/// SGR 是累积语义：ESC[31m 之后再 ESC[1;44m 会保留红色前景、旧属性不清除。
+/// 因此每个变化点都以 0 开头先重置，再设置本 cell 的完整属性，
+/// 避免属性跨字符/跨行残留串色（多行彩色 art 尤其明显）。
+/// 属性顺序固定：flags → fg → bg；只输出与默认不同者。
+fn append_sgr(out: &mut String, a: &Attr) {
+    // 先重置，保证这条 SGR 表达的是绝对属性而非增量
+    let mut codes: Vec<String> = vec!["0".into()];
+    // flags（部分与 SGR 码一一对应）
+    if a.flags & F_BOLD != 0 { codes.push("1".into()); }
+    if a.flags & F_DIM != 0 { codes.push("2".into()); }
+    if a.flags & F_ITALIC != 0 { codes.push("3".into()); }
+    if a.flags & F_ULINE != 0 { codes.push("4".into()); }
+    if a.flags & F_BLINK != 0 { codes.push("5".into()); }
+    if a.flags & F_REVERSE != 0 { codes.push("7".into()); }
+    if a.flags & F_HIDDEN != 0 { codes.push("8".into()); }
+    if a.flags & F_STRIKE != 0 { codes.push("9".into()); }
+    // 前景色：默认 Pallet(7)
+    match a.fg {
+        Color::Pallet(7) => {}
+        Color::Pallet(i) if i < 8 => codes.push((30 + i).to_string()),
+        Color::Pallet(i) => codes.push((90 + i - 8).to_string()),
+        Color::X256(i) => codes.push(format!("38;5;{i}")),
+        Color::Rgb(r, g, b) => codes.push(format!("38;2;{r};{g};{b}")),
+    }
+    // 背景色：默认 Pallet(0)
+    match a.bg {
+        Color::Pallet(0) => {}
+        Color::Pallet(i) if i < 8 => codes.push((40 + i).to_string()),
+        Color::Pallet(i) => codes.push((100 + i - 8).to_string()),
+        Color::X256(i) => codes.push(format!("48;5;{i}")),
+        Color::Rgb(r, g, b) => codes.push(format!("48;2;{r};{g};{b}")),
+    }
+    out.push_str("\x1b[");
+    out.push_str(&codes.join(";"));
+    out.push('m');
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attr {
     pub fg: Color,
@@ -613,6 +651,76 @@ impl Term {
                     out.push(c.ch);
                 }
             }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 取矩形选区的 ANSI 文本：在每个颜色/属性变化点插入 SGR 转义序列。
+    /// 用于 ANSI 复制——把屏幕上的颜色码还原成可在 BBS 编辑器里复用的 Esc 序列。
+    /// a=(起始行,起始列)，b=(结束行,结束列)；首行从 a 列起，末行到 b 列（含），中间整行。
+    /// 行首总是先重置，行尾不残留属性。
+    pub fn ansi_text(&self, a: (usize, usize), b: (usize, usize)) -> String {
+        let mut out = String::new();
+        for row in a.0..=b.0.min(self.doc_len().saturating_sub(1)) {
+            let l = self.doc_line(row);
+            let from_col = if row == a.0 { a.1 } else { 0 };
+            let end_col = if row == b.0 { b.1 } else { usize::MAX };
+            // 裁掉行尾纯默认空格：终端每行默认填满 80 列，若原样复制，
+            // 每一行都会带一大串尾随空格。带背景色/属性的空格是 ANSI art
+            // 的一部分（色块就用它画），必须保留，因此只裁默认属性的空格。
+            let mut last_col = 0usize;
+            let mut has_content = false;
+            let mut scan_col = 0usize;
+            for c in l.iter() {
+                if c.cont { continue; }
+                let w = if c.wide { 2 } else { 1 };
+                if c.ch != ' ' || c.attr != Attr::default() {
+                    last_col = scan_col + w - 1;
+                    has_content = true;
+                }
+                scan_col += w;
+            }
+            // 每行开头重置，避免上一行属性串到本行
+            out.push_str("\x1b[0m");
+            if !has_content {
+                // 整行都是默认空格：不输出任何字符，避免尾随空格污染复制结果
+                out.push_str("\x1b[0m");
+                out.push('\n');
+                continue;
+            }
+            let end_col = end_col.min(last_col);
+            let mut prev = Attr::default();
+            let mut first = true;
+            let mut col = 0usize;
+            for c in l.iter() {
+                // 宽字符在 grid 里是两格：左半 wide=true 占 [col,col+2)，右半 cont=true
+                // 属于同一字符、不占额外列。列推进必须与 crop_rect 的 width_cjk 对齐，
+                // 否则每个宽字符多算 1 列，末行按 end_col 裁剪时会提前 break、丢字符。
+                let w = if c.wide { 2 } else { 1 };
+                if c.cont {
+                    continue;
+                }
+                if col + w > from_col && col <= end_col {
+                    if first {
+                        if c.attr != Attr::default() {
+                            append_sgr(&mut out, &c.attr);
+                        }
+                        first = false;
+                    } else if c.attr != prev {
+                        append_sgr(&mut out, &c.attr);
+                    }
+                    prev = c.attr;
+                    out.push(c.ch);
+                }
+                col += w;
+                if col > end_col {
+                    break;
+                }
+            }
+            // 行尾显式关闭属性：BBS 编辑器对换行后行首 ESC 的处理不可靠，
+            // 行尾不重置会让上一行的颜色跨行串到下一行（多行彩色 art 出现大块色块）。
+            out.push_str("\x1b[0m");
             out.push('\n');
         }
         out
@@ -1266,6 +1374,69 @@ mod tests {
 
     fn mk() -> Term {
         Term::new(80, 24)
+    }
+
+    #[test]
+    fn ansi_copy_restores_colors() {
+        let mut t = mk();
+        // 红色"AB"，绿色"C"，默认"D"
+        t.feed(b"\x1b[31mAB\x1b[32mC\x1b[0mD");
+        let out = t.ansi_text((0, 0), (0, 3));
+        assert!(out.starts_with("\x1b[0m"), "行首应重置: {out:?}");
+        assert!(out.contains("\x1b[0;31mAB"), "应保留红色段(绝对属性): {out:?}");
+        assert!(out.contains("\x1b[0;32mC"), "应保留绿色段(绝对属性): {out:?}");
+        assert!(out.contains("\x1b[0mD"), "回默认应重置: {out:?}");
+        assert!(out.ends_with("\x1b[0m\n"), "行尾应关闭属性: {out:?}");
+        let visible = out.replace("\x1b[0;31m", "").replace("\x1b[0;32m", "")
+            .replace("\x1b[0m", "").replace('\n', "");
+        assert_eq!(visible, "ABCD");
+    }
+
+    #[test]
+    fn ansi_copy_rect_crops_columns() {
+        let mut t = mk();
+        t.feed(b"abcd");
+        // 只选第 1..3 列（含）
+        let out = t.ansi_text((0, 1), (0, 3));
+        assert!(out.contains("bcd"), "应含 bcd: {out:?}");
+        assert!(!out.contains('a'), "不应含 a: {out:?}");
+    }
+
+    #[test]
+    fn ansi_copy_wide_char_does_not_shorten_selection() {
+        // "中AB" 占 4 个网格列：中=[0,2)，A=[2,3)，B=[3,4)。
+        // 选到列 3（B 所在列）应完整复制中AB；宽字符右半若被重复计列会提前 break 丢 B。
+        let mut t = mk();
+        t.feed_chars("中AB");
+        let out = t.ansi_text((0, 0), (0, 3));
+        assert!(out.contains('中'), "应含宽字符: {out:?}");
+        assert!(out.contains('A'), "应含 A: {out:?}");
+        assert!(out.contains('B'), "应含 B（宽字符后末列不应被截断）: {out:?}");
+    }
+
+    #[test]
+    fn ansi_copy_flags_and_true_color() {
+        let mut t = mk();
+        t.feed(b"\x1b[1;4mX\x1b[38;2;10;20;30mY");
+        let out = t.ansi_text((0, 0), (0, 1));
+        assert!(out.contains("\x1b[0;1;4mX"), "粗体+下划线(绝对属性): {out:?}");
+        assert!(out.contains("\x1b[0;1;4;38;2;10;20;30mY"), "真彩色(绝对属性): {out:?}");
+    }
+
+    #[test]
+    fn ansi_copy_multiline_resets_colors_each_line() {
+        // 两行不同颜色：每行开头、结尾都必须重置，否则上一行颜色串到下一行
+        let mut t = mk();
+        t.feed(b"\x1b[31mAB\x1b[0m\r\n\x1b[32mCD");
+        let out = t.ansi_text((0, 0), (1, 1));
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines.len(), 3, "两行+末尾换行: {out:?}");
+        for line in &lines[..2] {
+            assert!(line.starts_with("\x1b[0m"), "行首重置: {line:?}");
+            assert!(line.ends_with("\x1b[0m"), "行尾关闭属性: {line:?}");
+        }
+        assert!(lines[0].contains("\x1b[0;31mAB"), "首行红色: {out:?}");
+        assert!(lines[1].contains("\x1b[0;32mCD"), "次行绿色: {out:?}");
     }
 
     fn row_text(t: &Term, r: usize) -> String {
