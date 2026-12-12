@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         viewport: {
             let mut vb = egui::ViewportBuilder::default()
                 .with_title("ATerm")
-                .with_inner_size([1120.0, 860.0])
+                .with_inner_size(crate::gui::DEFAULT_WINDOW_SIZE)
                 .with_min_inner_size([520.0, 320.0]);
             if let Some(icon) = icon_rgba(32) {
                 vb = vb.with_icon(icon);

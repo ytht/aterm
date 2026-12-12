@@ -10,10 +10,14 @@ use egui::{
     TextFormat, Vec2, pos2, vec2,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const FONT_FAMILY: &str = "fterm";
+
+/// 初始窗口客户区尺寸（启动视口与托盘菜单「恢复默认窗口」共用）。
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1120.0, 860.0];
 
 /// 文档坐标（绝对行号, 列）
 pub type DocPos = (usize, usize);
@@ -112,6 +116,10 @@ pub struct App {
     pub ssh_pass: String,
     /// 启动后窗口是否已居中（只执行一次）
     centered: bool,
+    /// 「恢复默认窗口」已发尺寸命令、等尺寸生效后再居中
+    center_pending: bool,
+    /// 等待尺寸生效的兜底帧数（到不了目标尺寸时也强制居中一次）
+    center_wait_frames: u32,
     /// 标题栏图标是否已显式设置成功（未成功则每帧重试）
     pub titlebar_icon_set: bool,
     /// 上一帧窗口是否最大化（最大化时字号自动 20，还原时恢复原字号）
@@ -200,6 +208,8 @@ impl App {
             ssh_user: String::new(),
             ssh_pass: String::new(),
             centered: false,
+            center_pending: false,
+            center_wait_frames: 0,
             titlebar_icon_set: false,
             was_maximized: false,
             pre_max_font_size: 0.0,
@@ -447,6 +457,21 @@ impl App {
         if self.dlg == Dlg::None && self.props_tab.is_none() && self.update.should_prompt() {
             self.dlg = Dlg::Update;
         }
+        // 托盘菜单「恢复默认窗口」：全局 handler 置位信号并用 Win32 唤回窗口；
+        // 这里在 egui 帧内取消最大化、复位尺寸，居中延后到尺寸真正生效后执行
+        // （center_on_screen 按「当前 outer_rect 尺寸」算位置，同帧发尺寸命令会读到旧尺寸，导致居中偏移）。
+        // 字号沿用既有的最大化还原逻辑：若从最大化还原，下面的 tick 会自动恢复成 pre_max_font_size。
+        if RESET_WINDOW.swap(false, Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
+                DEFAULT_WINDOW_SIZE[0],
+                DEFAULT_WINDOW_SIZE[1],
+            )));
+            self.centered = false;
+            self.center_pending = true;
+            self.center_wait_frames = 60; // 约 1 秒兜底：尺寸迟迟不到位也居中
+            ctx.request_repaint();
+        }
         // 窗口最大化 → 字号自动 20、立刻生效；还原 → 恢复最大化前字号
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         if maximized != self.was_maximized {
@@ -477,15 +502,41 @@ impl App {
         self.handle_tray_events(&ctx);
         self.handle_close(&ctx);
 
-        // 启动时把窗口移到屏幕正中（等首帧拿到窗口/显示器尺寸后执行一次）。
-        // 注意：居中底层是 set_outer_position，winit 会顺带清除最大化状态；
+        // 把窗口移到屏幕正中：
+        // - 启动时等首帧拿到窗口/显示器尺寸后执行一次；
+        // - 「恢复默认窗口」时先复位尺寸，等 inner_rect 变成初始大小后再居中，
+        //   否则 center_on_screen 会按旧的（被缩小后的）outer_rect 算位置而偏移。
+        // 居中底层是 set_outer_position，winit 会顺带清除最大化状态；
         // 因此已最大化时绝不发居中命令，避免把用户的最大化还原掉。
         if !self.centered {
-            if maximized {
+            if maximized && !self.center_pending {
+                // 启动时就处于最大化：跳过居中（还原时也不补做）
                 self.centered = true;
-            } else if let Some(cmd) = egui::ViewportCommand::center_on_screen(&ctx) {
-                ctx.send_viewport_cmd(cmd);
-                self.centered = true;
+            } else if !maximized {
+                // 兜底：等待帧数耗尽也放行，避免尺寸因显示器边界等原因永远到不了目标值
+                if self.center_wait_frames > 0 {
+                    self.center_wait_frames -= 1;
+                }
+                let size_ready = if self.center_pending {
+                    self.center_wait_frames == 0
+                        || ctx.input(|i| {
+                            i.viewport().inner_rect.map_or(false, |r| {
+                                let s = r.size();
+                                (s.x - DEFAULT_WINDOW_SIZE[0]).abs() < 2.0
+                                    && (s.y - DEFAULT_WINDOW_SIZE[1]).abs() < 2.0
+                            })
+                        })
+                } else {
+                    true
+                };
+                if size_ready {
+                    if let Some(cmd) = egui::ViewportCommand::center_on_screen(&ctx) {
+                        ctx.send_viewport_cmd(cmd);
+                    }
+                    self.centered = true;
+                    self.center_pending = false;
+                    self.center_wait_frames = 0;
+                }
             }
         }
 
@@ -2879,14 +2930,19 @@ pub fn img_zoom_size(natural: Vec2, scale: f32, avail: Vec2) -> Vec2 {
     vec2((w * fit).max(1.0), (h * fit).max(1.0))
 }
 
+/// 托盘菜单「恢复默认窗口」的跨线程信号（托盘 handler 置位 → egui 主帧消费）。
+static RESET_WINDOW: AtomicBool = AtomicBool::new(false);
+
 /// 创建托盘图标与右键菜单（失败返回 None，程序退化为原来的关闭即退出）。
 fn create_tray() -> Option<tray_icon::TrayIcon> {
     let icon = crate::icon_rgba(32)?;
     let icon = tray_icon::Icon::from_rgba(icon.rgba, icon.width, icon.height).ok()?;
     let menu = tray_icon::menu::Menu::new();
     let show = tray_icon::menu::MenuItem::with_id("show", "显示 ATerm", true, None);
+    let reset = tray_icon::menu::MenuItem::with_id("reset", "恢复默认窗口", true, None);
     let quit = tray_icon::menu::MenuItem::with_id("quit", "退出 ATerm", true, None);
     menu.append(&show).ok()?;
+    menu.append(&reset).ok()?;
     menu.append(&quit).ok()?;
     let tray = tray_icon::TrayIconBuilder::new()
         .with_icon(icon)
@@ -2911,6 +2967,10 @@ fn create_tray() -> Option<tray_icon::TrayIcon> {
     tray_icon::menu::MenuEvent::set_event_handler(Some(Arc::new(
         |ev: tray_icon::menu::MenuEvent| match ev.id.0.as_str() {
             "show" => restore_main_window(),
+            "reset" => {
+                RESET_WINDOW.store(true, Ordering::SeqCst);
+                restore_main_window();
+            }
             "quit" => std::process::exit(0),
             _ => {}
         },
