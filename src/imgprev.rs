@@ -133,10 +133,58 @@ fn split_url(url: &str) -> Option<(String, u16, String, bool)> {
 
 /// 明文 HTTP GET（https 交给系统 WinHTTP，复用系统证书校验）。
 /// 返回 (Content-Type, 正文)；非图片扩展名的链接只探前 256KB。
+/// 明文路径手动跟随最多 3 次重定向。
 fn http_get(url: &str, limit: usize) -> Result<(String, Vec<u8>), String> {
+    let mut url = url.to_string();
+    for _ in 0..4 {
+        match http_get_once(&url, limit)? {
+            HttpResult::Body(ctype, body) => return Ok((ctype, body)),
+            HttpResult::Redirect(loc) => {
+                url = resolve_location(&url, &loc).ok_or("重定向地址非法")?;
+            }
+        }
+    }
+    Err("重定向次数过多".into())
+}
+
+enum HttpResult {
+    Body(String, Vec<u8>),
+    Redirect(String),
+}
+
+/// 把 Location 头解析成绝对 URL（支持绝对地址、以 / 开头的绝对路径、相对当前目录）。
+fn resolve_location(cur: &str, loc: &str) -> Option<String> {
+    let loc = loc.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Some(loc.to_string());
+    }
+    let (host, port, path, tls) = split_url(cur)?;
+    let scheme = if tls { "https" } else { "http" };
+    let base = if loc.starts_with('/') {
+        loc.to_string()
+    } else {
+        let dir = match path.rfind('/') {
+            Some(i) => &path[..=i],
+            None => "/",
+        };
+        format!("{dir}{loc}")
+    };
+    let default = if tls { 443 } else { 80 };
+    let auth = if port == default {
+        host
+    } else {
+        format!("{host}:{port}")
+    };
+    Some(format!("{scheme}://{auth}{base}"))
+}
+
+fn http_get_once(url: &str, limit: usize) -> Result<HttpResult, String> {
     let (host, port, path, tls) = split_url(url).ok_or("URL 格式不支持")?;
     if tls {
-        return winhttp_get(url, limit);
+        return winhttp_get(url, limit).map(|(c, b)| HttpResult::Body(c, b));
     }
     let addr = (host.as_str(), port)
         .to_socket_addrs()
@@ -161,17 +209,23 @@ fn http_get(url: &str, limit: usize) -> Result<(String, Vec<u8>), String> {
         .ok_or("响应格式异常")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let status = head.split_whitespace().nth(1).unwrap_or("");
+    if matches!(status, "301" | "302" | "303" | "307" | "308") {
+        let loc = header_value(&head, "location");
+        if !loc.is_empty() {
+            return Ok(HttpResult::Redirect(loc));
+        }
+    }
     if status != "200" {
         return Err(format!("服务器返回 {status}"));
     }
     let ctype = header_value(&head, "content-type");
     let body = &raw[split + 4..];
     let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
-    let out = if chunked { dechunk(body)? } else { body.to_vec() };
-    if out.len() > MAX_BYTES {
-        return Err("图片超过 8MB，已放弃".into());
+    let out = if chunked { dechunk(body, limit)? } else { body.to_vec() };
+    if out.len() > limit {
+        return Err(format!("内容超过 {}MB 上限", limit / 1024 / 1024));
     }
-    Ok((ctype, out))
+    Ok(HttpResult::Body(ctype, out))
 }
 
 /// 取响应头字段值（大小写不敏感）。
@@ -188,7 +242,7 @@ fn header_value(head: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn dechunk(body: &[u8]) -> Result<Vec<u8>, String> {
+fn dechunk(body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < body.len() {
@@ -207,8 +261,8 @@ fn dechunk(body: &[u8]) -> Result<Vec<u8>, String> {
         }
         out.extend_from_slice(&body[i..i + size]);
         i += size + 2;
-        if out.len() > MAX_BYTES {
-            return Err("图片超过 8MB，已放弃".into());
+        if out.len() > limit {
+            return Err(format!("内容超过 {}MB 上限", limit / 1024 / 1024));
         }
     }
     Ok(out)
@@ -261,6 +315,7 @@ fn winhttp_get(url: &str, limit: usize) -> Result<(String, Vec<u8>), String> {
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
 
@@ -303,8 +358,24 @@ fn winhttp_get(url: &str, limit: usize) -> Result<(String, Vec<u8>), String> {
                 let n = (len as usize / 2).min(buf.len());
                 ctype = String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').to_string();
             }
+            // 校验 HTTP 状态码（WinHTTP 已自动跟随重定向）
+            let mut status = 0u32;
+            let mut slen = 4u32;
+            let mut sidx = 0u32;
+            if WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&mut status as *mut u32).cast::<u16>(),
+                &mut slen,
+                &mut sidx,
+            ) != 0
+                && status != 200
+            {
+                err = format!("服务器返回 {status}");
+            }
             let _ = WINHTTP_QUERY_FLAG_NUMBER;
-            loop {
+            while err.is_empty() {
                 let mut avail = 0u32;
                 if WinHttpQueryDataAvailable(req, &mut avail) == 0 || avail == 0 {
                     break;
@@ -379,7 +450,29 @@ mod tests {
 
     #[test]
     fn dechunk_basic() {
-        assert_eq!(dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
-        assert!(dechunk(b"zz\r\n").is_err());
+        assert_eq!(dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", MAX_BYTES).unwrap(), b"abcde");
+        assert!(dechunk(b"zz\r\n", MAX_BYTES).is_err());
+        assert!(dechunk(b"3\r\nabc\r\n0\r\n\r\n", 2).is_err());
+    }
+
+    #[test]
+    fn redirect_location_resolution() {
+        assert_eq!(
+            resolve_location("http://a.com/x/y.png", "https://b.com/z.png").as_deref(),
+            Some("https://b.com/z.png")
+        );
+        assert_eq!(
+            resolve_location("http://a.com/x/y.png", "/z.png").as_deref(),
+            Some("http://a.com/z.png")
+        );
+        assert_eq!(
+            resolve_location("http://a.com/x/y.png", "z.png").as_deref(),
+            Some("http://a.com/x/z.png")
+        );
+        assert_eq!(
+            resolve_location("https://a.com:8443/x/y.png", "/z.png").as_deref(),
+            Some("https://a.com:8443/z.png")
+        );
+        assert!(resolve_location("http://a.com/x", "").is_none());
     }
 }

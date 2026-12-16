@@ -605,6 +605,15 @@ impl Term {
         Arc::new(self.lines.get(j).cloned().unwrap_or_else(|| self.blank_line()))
     }
 
+    /// 取第 i 个文档行的借用切片（渲染热路径用，零分配；越界返回空切片）。
+    pub fn doc_row(&self, i: usize) -> &[Cell] {
+        if let Some(sb) = self.scrollback.get(i) {
+            return sb.as_slice();
+        }
+        let j = i.saturating_sub(self.scrollback.len());
+        self.lines.get(j).map(|l| l.as_slice()).unwrap_or(&[])
+    }
+
     /// 取文档区间 [from, to) 的纯文本，用于复制。
     pub fn doc_text(&self, from: usize, to: usize) -> String {
         let mut out = String::new();
@@ -1249,9 +1258,11 @@ impl Term {
 
     fn sgr(&mut self) {
         let mut i = 0;
-        let ps: Vec<i32> = self.params.clone();
+        // 复用 params 缓冲：take 出来遍历，结束再放回，避免热路径每帧 clone
+        let ps = std::mem::take(&mut self.params);
         if ps.is_empty() {
             self.pen = Attr::default();
+            self.params = ps;
             return;
         }
         while i < ps.len() {
@@ -1302,6 +1313,7 @@ impl Term {
             }
             i += 1;
         }
+        self.params = ps;
     }
 
     fn apply_sgr_color(&mut self, which: i32, c: Color) {

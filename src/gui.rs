@@ -3,7 +3,7 @@
 use crate::config::{self, CharEncoding, ColorScheme, Settings, Site};
 use crate::dialogs::{self, Dlg};
 use crate::net::{self, Cmd, Conn, Phase, SpawnCtx};
-use crate::term::{self, Cell, Color, CursorStyle, Line};
+use crate::term::{self, Cell, Color, CursorStyle};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Panel, Pos2, Rect, Stroke,
@@ -158,14 +158,18 @@ impl App {
     pub fn new(ctx: egui::Context, rt: SpawnCtx) -> App {
         let cfg = config::load();
         let cfg_path_shown = config::config_path().display().to_string();
-        // 更新检查的代理：取第一个代理；未设置则用内置 socks5 127.0.0.1:7890
-        let update_proxy = cfg.proxies.first().map(|p| crate::update::ProxyInfo {
-            host: p.host.clone(),
-            port: p.port,
-            auth: p.auth,
-            user: p.user.clone(),
-            pass: p.pass.clone(),
-        });
+        // 更新检查的用户代理：取第一条有效代理；未设置则 None（直连失败后尝试系统代理）
+        let update_proxy = cfg
+            .proxies
+            .first()
+            .filter(|p| !p.host.trim().is_empty() && p.port > 0)
+            .map(|p| crate::update::ProxyInfo {
+                host: p.host.clone(),
+                port: p.port,
+                auth: p.auth,
+                user: p.user.clone(),
+                pass: p.pass.clone(),
+            });
         let mut app = App {
             cfg,
             cfg_path_shown,
@@ -185,7 +189,7 @@ impl App {
             fonts_installed: false,
             font_bits: 0,
             font_chain: String::new(),
-            sys_fonts: enum_system_fonts(),
+            sys_fonts: load_sys_fonts(),
             glyph_cache: HashMap::new(),
             draft_site: Site::default(),
             draft_proxy: Proxy::default(),
@@ -224,9 +228,7 @@ impl App {
             hover_img_scale: 1.0,
             img_tip_rect: Rect::NOTHING,
             tab_closed: false,
-            update: crate::update::UpdateChecker::with_proxy(
-                update_proxy.unwrap_or_default(),
-            ),
+            update: crate::update::UpdateChecker::with_proxy(update_proxy),
         };
         app.tray = create_tray();
         app.tabs.push(Tab::new(
@@ -775,7 +777,10 @@ impl App {
             }
         }
         self.flush_macro_buf(ctx.input(|i| i.time));
-        ctx.request_repaint_after(Duration::from_millis(60));
+        // 有连接时每 60ms 轮询后台输出；仅欢迎页空闲时降到 500ms，
+        // 减少空转重绘，同时仍能及时消费托盘信号与更新检查计时。
+        let poll_ms = if self.tabs.iter().any(|t| t.conn.is_some()) { 60 } else { 500 };
+        ctx.request_repaint_after(Duration::from_millis(poll_ms));
     }
 
     /// 把活动终端收到的 OSC 标题同步到窗口标题（无标题时显示 "ATerm"）。
@@ -969,7 +974,7 @@ impl App {
     // ---------------------------------------------------- 欢迎页
 
     fn draw_welcome(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let scheme = self.cfg.scheme().clone();
+        let scheme = self.cfg.scheme();
         ui.painter().rect_filled(rect, 0.0, rgb(scheme.bg));
         let fg = rgb(scheme.fg);
         let fid = self.font_id();
@@ -994,32 +999,24 @@ impl App {
     // ---------------------------------------------------- 终端绘制
 
     fn draw_screen(&mut self, ui: &mut egui::Ui, conn: &Conn, tab: &mut Tab, rect: Rect) {
-        let scheme = self.cfg.scheme().clone();
+        let scheme = self.cfg.scheme();
         let (cw, ch) = (self.cell_w, self.cell_h);
         let mut painter = ui.painter().clone();
         painter.rect_filled(rect, 0.0, rgb(scheme.bg));
         // 裁剪到终端区域，超出视口的列/行不绘制
         painter.set_clip_rect(rect);
 
+        // 一次性持锁取屏幕行切片（零分配，避免每帧 clone 24 行 Arc）
+        let Ok(t) = conn.term.lock() else { return };
         // 终端网格固定为站点尺寸（BBS 按 80×24 定位），不随窗口缩放
-        let (term_cols, term_rows) = {
-            let Ok(t) = conn.term.lock() else { return };
-            (t.cols as usize, t.rows as usize)
-        };
-
-        let (total, cx, cy, visible, style) = {
-            let Ok(t) = conn.term.lock() else { return };
-            (t.doc_len(), t.cx, t.cy, t.cursor_visible, t.cursor_style)
-        };
+        let (term_cols, term_rows) = (t.cols as usize, t.rows as usize);
+        let (total, cx, cy, visible, style) =
+            (t.doc_len(), t.cx, t.cy, t.cursor_visible, t.cursor_style);
 
         // BBS 不做历史回溯：只显示当前屏幕 term_rows 行、顶置
         let start = total.saturating_sub(term_rows);
         let vis = total.saturating_sub(start).min(term_rows);
-
-        let lines: Vec<Arc<Line>> = {
-            let Ok(t) = conn.term.lock() else { return };
-            (0..vis).map(|i| t.doc_line(start + i)).collect()
-        };
+        let lines: Vec<&[Cell]> = (0..vis).map(|i| t.doc_row(start + i)).collect();
         let sel = norm_sel(tab.sel_anchor, tab.sel_head);
 
         for ri in 0..vis {
@@ -1194,6 +1191,10 @@ impl App {
             job.break_on_newline = false;
             job.keep_trailing_whitespace = true;
             let g = self.ctx.fonts_mut(|f| f.layout_job(job));
+            // 真彩色 art/长会话可能让字形缓存无限膨胀，超上限直接清空重建
+            if self.glyph_cache.len() >= 8192 {
+                self.glyph_cache.clear();
+            }
             self.glyph_cache.insert(key, g);
         }
         let g = self.glyph_cache[&key].clone();
@@ -2104,6 +2105,61 @@ fn no_wrap() -> TextWrapping {
 
 pub fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// 系统字体缓存文件：启动时避免每次都同步起 PowerShell（耗时数百 ms~1s）。
+fn fonts_cache_path() -> Option<std::path::PathBuf> {
+    dirs::cache_dir().map(|d| d.join("ATerm").join("sysfonts.txt"))
+}
+
+fn read_fonts_cache(p: &std::path::Path) -> Option<Vec<(String, String, u32)>> {
+    let txt = std::fs::read_to_string(p).ok()?;
+    let mut out = Vec::new();
+    for line in txt.lines() {
+        let mut it = line.splitn(3, '\t');
+        let name = it.next()?.to_string();
+        let path = it.next()?.to_string();
+        let idx = it.next()?.parse::<u32>().ok()?;
+        if !name.is_empty() && !path.is_empty() {
+            out.push((name, path, idx));
+        }
+    }
+    Some(out)
+}
+
+/// 读缓存（7 天内有效）；过期或缺失才枚举并重写缓存。
+fn load_sys_fonts() -> Vec<(String, String, u32)> {
+    let cache = fonts_cache_path();
+    let fresh = cache
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_secs() < 7 * 86400)
+        .unwrap_or(false);
+    if fresh
+        && let Some(list) = cache.as_ref().and_then(|p| read_fonts_cache(p))
+        && !list.is_empty()
+    {
+        return list;
+    }
+    let list = enum_system_fonts();
+    if !list.is_empty()
+        && let Some(p) = &cache
+    {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let body: String = list
+            .iter()
+            .map(|(n, path, idx)| format!("{n}\t{path}\t{idx}\n"))
+            .collect();
+        let _ = std::fs::write(p, body);
+    } else if let Some(list) = cache.as_ref().and_then(|p| read_fonts_cache(p)) {
+        // 枚举失败（PowerShell 不可用等）时退回旧缓存
+        return list;
+    }
+    list
 }
 
 /// 枚举系统已安装字体，返回 (显示名, 文件绝对路径, ttc 索引)。

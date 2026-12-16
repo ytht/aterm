@@ -11,12 +11,10 @@ const API_URL: &str = "https://api.github.com/repos/ytht/aterm/releases/latest";
 const FIRST_DELAY: Duration = Duration::from_secs(30 * 60);
 /// 连接超时/失败：24 小时后再试。
 const RETRY_ON_ERROR: Duration = Duration::from_secs(24 * 60 * 60);
-/// 直连失败后：5 分钟用代理再试一次。
-const RETRY_VIA_PROXY: Duration = Duration::from_secs(5 * 60);
 /// 用户选择「暂不下载」：168 小时后再提醒。
 const RETRY_ON_DECLINE: Duration = Duration::from_secs(168 * 60 * 60);
 
-/// 代理连接参数（业务层明文；取自站点设置的第一个代理，未设置则用内置默认）。
+/// 代理连接参数（业务层明文；取自站点设置的第一条代理）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyInfo {
     pub host: String,
@@ -53,8 +51,8 @@ pub struct Release {
 enum CheckResult {
     /// 已是最新或本地更新（不需要弹窗）。
     UpToDate,
-    /// 网络失败（含超时）；via_proxy 标记本次是否走代理，决定下一步间隔。
-    Failed { via_proxy: bool },
+    /// 网络失败（含超时，直连与代理回退均失败）。
+    Failed,
     /// 发现新版本。
     Found(Release),
 }
@@ -79,16 +77,16 @@ pub struct UpdateChecker {
     /// 手动检查结果通道（与后台自动检查的 slot 分离）。
     manual_slot: Slot,
     manual_state: ManualState,
-    /// 代理参数（App 从站点设置注入；未设置时用内置默认）。
-    proxy: ProxyInfo,
+    /// 用户设置的第一条代理；None = 未设置，直连失败时尝试系统代理。
+    proxy: Option<ProxyInfo>,
 }
 
 #[derive(Debug)]
 enum Phase {
-    /// 等待到点检查；bool = 下次检查是否走代理。
-    Waiting(Instant, bool),
-    /// 后台检查进行中；bool = 本次是否走代理（仅测试断言用）。
-    Checking(#[allow(dead_code)] bool),
+    /// 等待到点检查。
+    Waiting(Instant),
+    /// 后台检查进行中（直连失败时内部自动回落用户代理/系统代理）。
+    Checking,
     /// 发现新版本，等待用户决定（弹窗打开）。
     Prompt(Release),
     /// 用户已选择下载：本次运行不再检查。
@@ -96,26 +94,26 @@ enum Phase {
 }
 
 impl UpdateChecker {
-    /// 用默认代理（socks5h 127.0.0.1:7890）构造（仅测试用）。
+    /// 未设置用户代理（仅测试用）。
     #[cfg(test)]
     pub fn new() -> Self {
-        Self::with_proxy(ProxyInfo::default())
+        Self::with_proxy(None)
     }
 
-    /// App 注入站点设置里的第一个代理（未设置时传默认）。
-    pub fn with_proxy(proxy: ProxyInfo) -> Self {
+    /// App 注入站点设置里的第一条代理；未设置传 None。
+    pub fn with_proxy(proxy: Option<ProxyInfo>) -> Self {
         Self::with_first_delay_and_proxy(FIRST_DELAY, proxy)
     }
 
     /// 供测试注入极短首次延迟，验证状态机流转。
     #[cfg(test)]
     fn with_first_delay(d: Duration) -> Self {
-        Self::with_first_delay_and_proxy(d, ProxyInfo::default())
+        Self::with_first_delay_and_proxy(d, None)
     }
 
-    fn with_first_delay_and_proxy(d: Duration, proxy: ProxyInfo) -> Self {
+    fn with_first_delay_and_proxy(d: Duration, proxy: Option<ProxyInfo>) -> Self {
         UpdateChecker {
-            phase: Phase::Waiting(Instant::now() + d, false),
+            phase: Phase::Waiting(Instant::now() + d),
             slot: Arc::new(Mutex::new(None)),
             manual_slot: Arc::new(Mutex::new(None)),
             manual_state: ManualState::Idle,
@@ -130,7 +128,7 @@ impl UpdateChecker {
         if let Some(r) = manual {
             self.manual_state = match r {
                 CheckResult::UpToDate => ManualState::UpToDate,
-                CheckResult::Failed { .. } => ManualState::Failed,
+                CheckResult::Failed => ManualState::Failed,
                 CheckResult::Found(rel) => ManualState::Found(rel),
             };
         }
@@ -139,42 +137,34 @@ impl UpdateChecker {
         let result = self.slot.lock().ok().and_then(|mut g| g.take());
         if let Some(r) = result {
             self.phase = match r {
-                CheckResult::UpToDate => Phase::Waiting(Instant::now() + RETRY_ON_ERROR, false),
-                // 直连失败 → 5 分钟后走代理重试一次；代理也失败 → 回 24 小时常规。
-                CheckResult::Failed { via_proxy } => {
-                    let (delay, next_proxy) = if via_proxy {
-                        (RETRY_ON_ERROR, false)
-                    } else {
-                        (RETRY_VIA_PROXY, true)
-                    };
-                    Phase::Waiting(Instant::now() + delay, next_proxy)
-                }
+                CheckResult::UpToDate => Phase::Waiting(Instant::now() + RETRY_ON_ERROR),
+                // 直连与代理回退都失败 → 24 小时后再试
+                CheckResult::Failed => Phase::Waiting(Instant::now() + RETRY_ON_ERROR),
                 CheckResult::Found(rel) => Phase::Prompt(rel),
             };
         }
 
         // 2) 到点则启动后台检查
         let due = match &self.phase {
-            Phase::Waiting(t, via_proxy) => Some((*t, *via_proxy)),
+            Phase::Waiting(t) => Some(*t),
             _ => None,
         };
-        if let Some((t, via_proxy)) = due
+        if let Some(t) = due
             && Instant::now() >= t
         {
-            self.phase = Phase::Checking(via_proxy);
-            spawn_check(ctx, rt, self.slot.clone(), via_proxy, self.proxy.clone());
+            self.phase = Phase::Checking;
+            spawn_check(ctx, rt, self.slot.clone(), self.proxy.clone());
         }
-
     }
 
-    /// 关于窗口点「检查更新」：立即发起一次直连检查，结果走手动通道。
+    /// 关于窗口点「检查更新」：立即发起检查（直连失败自动回落代理），结果走手动通道。
     /// 每次点击都会覆盖上一次结果。
     pub fn check_manual(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle) {
         if let Ok(mut g) = self.manual_slot.lock() {
             *g = None;
         }
         self.manual_state = ManualState::Checking;
-        spawn_check(ctx, rt, self.manual_slot.clone(), false, self.proxy.clone());
+        spawn_check(ctx, rt, self.manual_slot.clone(), self.proxy.clone());
     }
 
     /// 手动检查当前状态（对话框绘制用）。
@@ -206,7 +196,7 @@ impl UpdateChecker {
 
     /// 用户点了「暂不下载」或关闭弹窗：168 小时后再提醒。
     pub fn decline(&mut self) {
-        self.phase = Phase::Waiting(Instant::now() + RETRY_ON_DECLINE, false);
+        self.phase = Phase::Waiting(Instant::now() + RETRY_ON_DECLINE);
     }
 
     /// 当前正在提示的版本（对话框绘制用）。
@@ -225,7 +215,7 @@ impl UpdateChecker {
             slot: Arc::new(Mutex::new(None)),
             manual_slot: Arc::new(Mutex::new(None)),
             manual_state: ManualState::Idle,
-            proxy: ProxyInfo::default(),
+            proxy: None,
         }
     }
 }
@@ -234,16 +224,15 @@ fn spawn_check(
     ctx: &egui::Context,
     rt: &tokio::runtime::Handle,
     slot: Slot,
-    via_proxy: bool,
-    proxy: ProxyInfo,
+    proxy: Option<ProxyInfo>,
 ) {
     let ctx = ctx.clone();
     rt.spawn(async move {
-        let res = tokio::task::spawn_blocking(move || fetch_release(via_proxy, &proxy)).await;
+        let res = tokio::task::spawn_blocking(move || fetch_release_auto(proxy.as_ref())).await;
         let result = match res {
             Ok(Ok(Some(rel))) => CheckResult::Found(rel),
             Ok(Ok(None)) => CheckResult::UpToDate,
-            Ok(Err(_)) | Err(_) => CheckResult::Failed { via_proxy },
+            Ok(Err(_)) | Err(_) => CheckResult::Failed,
         };
         if let Ok(mut g) = slot.lock() {
             *g = Some(result);
@@ -253,22 +242,166 @@ fn spawn_check(
 }
 
 /// 拉取 Release 信息。返回 Ok(None) 表示已是最新；Err 表示失败/超时。
-/// via_proxy=true 时用系统 curl 走 SOCKS5 代理（WinHTTP 无法指定 SOCKS5）。
-fn fetch_release(via_proxy: bool, proxy: &ProxyInfo) -> Result<Option<Release>, String> {
-    let bytes = if via_proxy {
-        curl_download(API_URL, MAX_BYTES, proxy)?
-    } else {
-        crate::imgprev::download(API_URL, MAX_BYTES)?
+/// 先直连；失败时用用户设置的第一条代理重试，未设置代理则尝试系统代理。
+fn fetch_release_auto(proxy: Option<&ProxyInfo>) -> Result<Option<Release>, String> {
+    let local = env!("CARGO_PKG_VERSION");
+    let direct_err = match crate::imgprev::download(API_URL, MAX_BYTES)
+        .and_then(|b| parse_release(&b, local))
+    {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
     };
-    parse_release(&bytes, env!("CARGO_PKG_VERSION"))
+    let retry = if let Some(p) = proxy {
+        let proxy_url = format!("socks5h://{}:{}", p.host, p.port);
+        let cred = if p.auth && (!p.user.is_empty() || !p.pass.is_empty()) {
+            Some((p.user.as_str(), p.pass.as_str()))
+        } else {
+            None
+        };
+        curl_download(API_URL, MAX_BYTES, &proxy_url, cred)
+    } else if let Some(sp) = system_proxy() {
+        let (proxy_url, cred) = split_proxy_credentials(&sp);
+        curl_download(
+            API_URL,
+            MAX_BYTES,
+            &proxy_url,
+            cred.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+        )
+    } else {
+        return Err(direct_err);
+    };
+    match retry.and_then(|b| parse_release(&b, local)) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(format!("{direct_err}; 代理重试失败：{e}")),
+    }
 }
 
-/// 用系统 curl 经 SOCKS5 代理下载。socks5h = 域名由代理端解析（避免本地 DNS 污染）。
-/// 代理认证经 --proxy-user 传入（curl 会处理转义）；CREATE_NO_WINDOW 避免 GUI 程序闪黑窗。
-fn curl_download(url: &str, limit: usize, proxy: &ProxyInfo) -> Result<Vec<u8>, String> {
-    use std::process::Command;
+/// 系统代理：优先环境变量（HTTPS_PROXY/ALL_PROXY 等），其次 Windows 系统代理设置。
+fn system_proxy() -> Option<String> {
+    for k in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(normalize_proxy_url(v));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(p) = wininet_proxy() {
+            return Some(p);
+        }
+    }
+    None
+}
 
-    let server = format!("socks5h://{}:{}", proxy.host, proxy.port);
+/// 读 Windows 系统代理（WinINET 注册表：ProxyEnable + ProxyServer）。
+#[cfg(windows)]
+fn wininet_proxy() -> Option<String> {
+    use std::process::Command;
+    let mut cmd = Command::new("reg");
+    cmd.args([
+        "query",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+    ]);
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut enabled = false;
+    let mut server = String::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[0].eq_ignore_ascii_case("ProxyEnable") {
+            let v = cols[2].trim_start_matches("0x").trim_start_matches("0X");
+            enabled = u32::from_str_radix(v, 16).map(|n| n != 0).unwrap_or(false);
+        } else if cols.len() >= 3 && cols[0].eq_ignore_ascii_case("ProxyServer") {
+            server = cols[2..].join(" ");
+        }
+    }
+    if !enabled || server.trim().is_empty() {
+        return None;
+    }
+    let picked = pick_proxy_server(&server)?;
+    Some(normalize_proxy_url(&picked))
+}
+
+/// 解析系统代理值：`host:port` 或 `http=h:p;https=h:p`（https 优先）。
+fn pick_proxy_server(raw: &str) -> Option<String> {
+    let mut first: Option<String> = None;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => ("", part),
+        };
+        if v.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("https") {
+            return Some(v.to_string());
+        }
+        if k.eq_ignore_ascii_case("socks") && !v.contains("://") {
+            return Some(format!("socks5h://{v}"));
+        }
+        if first.is_none() {
+            first = Some(v.to_string());
+        }
+    }
+    first
+}
+
+/// 无协议前缀时补 http://（系统代理一般是 HTTP 代理）。
+fn normalize_proxy_url(v: &str) -> String {
+    let v = v.trim();
+    if v.contains("://") {
+        v.to_string()
+    } else {
+        format!("http://{v}")
+    }
+}
+
+/// 从代理 URL 中拆出 user:pass，返回 (去掉凭据的 URL, 凭据)，避免密码进入命令行。
+fn split_proxy_credentials(url: &str) -> (String, Option<(String, String)>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_string(), None);
+    };
+    let Some((auth, hostpart)) = rest.rsplit_once('@') else {
+        return (url.to_string(), None);
+    };
+    let (u, p) = auth.split_once(':').unwrap_or((auth, ""));
+    (
+        format!("{scheme}://{hostpart}"),
+        Some((u.to_string(), p.to_string())),
+    )
+}
+
+/// curl 配置文件双引号字符串转义。
+fn curl_quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 用系统 curl 经代理下载。socks5h = 域名由代理端解析（避免本地 DNS 污染）。
+/// 代理认证经 stdin 配置（-K -）传入，避免密码出现在进程命令行；
+/// CREATE_NO_WINDOW 避免 GUI 程序闪黑窗。
+fn curl_download(
+    url: &str,
+    limit: usize,
+    proxy_url: &str,
+    cred: Option<(&str, &str)>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -279,10 +412,11 @@ fn curl_download(url: &str, limit: usize, proxy: &ProxyInfo) -> Result<Vec<u8>, 
         "-H",
         "User-Agent: ATerm",
         "--proxy",
-        &server,
+        proxy_url,
     ]);
-    if proxy.auth {
-        cmd.arg("--proxy-user").arg(format!("{}:{}", proxy.user, proxy.pass));
+    let cfg = cred.map(|(u, p)| format!("proxy-user = \"{}\"\n", curl_quote(&format!("{u}:{p}"))));
+    if cfg.is_some() {
+        cmd.args(["-K", "-"]);
     }
     cmd.arg(url);
 
@@ -292,8 +426,17 @@ fn curl_download(url: &str, limit: usize, proxy: &ProxyInfo) -> Result<Vec<u8>, 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.stdin(if cfg.is_some() { Stdio::piped() } else { Stdio::null() });
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
 
-    let out = cmd.output().map_err(|e| format!("curl 启动失败：{e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("curl 启动失败：{e}"))?;
+    if let Some(cfg) = cfg
+        && let Some(mut si) = child.stdin.take()
+    {
+        let _ = si.write_all(cfg.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl 执行失败：{e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() { "curl 请求失败".into() } else { err });
@@ -387,11 +530,12 @@ mod tests {
         assert!(!c.should_prompt());
     }
 
-    /// 手动验证真实 GitHub API 链路（直连）：cargo test live_github -- --ignored --nocapture
+    /// 手动验证真实 GitHub API 链路（直连失败自动回落代理）：
+    /// cargo test live_github -- --ignored --nocapture
     #[test]
     #[ignore]
     fn live_github_api() {
-        match fetch_release(false, &ProxyInfo::default()) {
+        match fetch_release_auto(None) {
             Ok(Some(rel)) => println!("LIVE OK: newer version {} -> {}", rel.version, rel.url),
             Ok(None) => println!("LIVE OK: up to date ({})", env!("CARGO_PKG_VERSION")),
             Err(e) => panic!("LIVE FAILED: {e}"),
@@ -402,7 +546,9 @@ mod tests {
     #[test]
     #[ignore]
     fn live_proxy_api() {
-        match fetch_release(true, &ProxyInfo::default()) {
+        let res = curl_download(API_URL, MAX_BYTES, "socks5h://127.0.0.1:7890", None)
+            .and_then(|b| parse_release(&b, env!("CARGO_PKG_VERSION")));
+        match res {
             Ok(Some(rel)) => println!("LIVE PROXY OK: newer version {} -> {}", rel.version, rel.url),
             Ok(None) => println!("LIVE PROXY OK: up to date ({})", env!("CARGO_PKG_VERSION")),
             Err(e) => panic!("LIVE PROXY FAILED: {e}"),
@@ -432,11 +578,11 @@ mod tests {
         let ctx = egui::Context::default();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let mut c = UpdateChecker::with_first_delay(Duration::from_millis(1));
-        assert!(matches!(c.phase, Phase::Waiting(_, false)));
+        assert!(matches!(c.phase, Phase::Waiting(_)));
         sleep(Duration::from_millis(5));
         c.tick(&ctx, rt.handle());
-        // 到点后进入 Checking（后台任务由测试 runtime 执行）；首次为直连
-        assert!(matches!(c.phase, Phase::Checking(false)));
+        // 到点后进入 Checking（后台任务由测试 runtime 执行）
+        assert!(matches!(c.phase, Phase::Checking));
         assert!(!c.should_prompt());
     }
 
@@ -444,38 +590,25 @@ mod tests {
     fn decline_reschedules_and_accept_stops() {
         let mut c = UpdateChecker::new();
         c.decline();
-        assert!(matches!(c.phase, Phase::Waiting(_, false)));
+        assert!(matches!(c.phase, Phase::Waiting(_)));
         c.accept();
         assert!(matches!(c.phase, Phase::Accepted));
     }
 
-    /// 直连失败 → 5 分钟后代理重试（不直接 24h）；代理再失败 → 回 24h 常规。
+    /// 检查失败（直连与代理回退都失败）→ 24 小时后再试。
     #[test]
-    fn failure_retry_chain() {
+    fn failure_reschedules_24h() {
         let mut c = UpdateChecker::new();
-        // 模拟直连检查失败
         {
             let mut g = c.slot.lock().unwrap();
-            *g = Some(CheckResult::Failed { via_proxy: false });
+            *g = Some(CheckResult::Failed);
         }
-        c.tick(&egui::Context::default(), &tokio::runtime::Builder::new_current_thread().build().unwrap().handle());
+        c.tick(
+            &egui::Context::default(),
+            &tokio::runtime::Builder::new_current_thread().build().unwrap().handle(),
+        );
         match c.phase {
-            Phase::Waiting(due, next_proxy) => {
-                assert!(next_proxy, "直连失败后应安排代理重试");
-                let left = due.duration_since(Instant::now());
-                assert!(left > RETRY_VIA_PROXY - Duration::from_secs(1) && left <= RETRY_VIA_PROXY);
-            }
-            other => panic!("期望 Waiting，实际 {other:?}"),
-        }
-        // 代理也失败 → 回 24h 常规（下次直连）
-        {
-            let mut g = c.slot.lock().unwrap();
-            *g = Some(CheckResult::Failed { via_proxy: true });
-        }
-        c.tick(&egui::Context::default(), &tokio::runtime::Builder::new_current_thread().build().unwrap().handle());
-        match c.phase {
-            Phase::Waiting(due, next_proxy) => {
-                assert!(!next_proxy, "代理失败后应恢复直连常规");
+            Phase::Waiting(due) => {
                 let left = due.duration_since(Instant::now());
                 assert!(left > RETRY_ON_ERROR - Duration::from_secs(1) && left <= RETRY_ON_ERROR);
             }
@@ -483,18 +616,27 @@ mod tests {
         }
     }
 
-    /// 到点时按 next_proxy 标记决定是否用代理发起检查。
+    /// 系统代理值解析与凭据拆分（纯函数）。
     #[test]
-    fn proxy_flag_drives_check_mode() {
-        use std::thread::sleep;
-        let ctx = egui::Context::default();
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let mut c = UpdateChecker::with_first_delay(Duration::from_millis(1));
-        // 手动把下次检查标成走代理
-        c.phase = Phase::Waiting(Instant::now(), true);
-        sleep(Duration::from_millis(2));
-        c.tick(&ctx, rt.handle());
-        assert!(matches!(c.phase, Phase::Checking(true)));
+    fn proxy_helpers() {
+        assert_eq!(pick_proxy_server("127.0.0.1:7890").as_deref(), Some("127.0.0.1:7890"));
+        assert_eq!(
+            pick_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443").as_deref(),
+            Some("127.0.0.1:8443")
+        );
+        assert_eq!(pick_proxy_server("http=127.0.0.1:8080").as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(pick_proxy_server("").as_deref(), None);
+        assert_eq!(normalize_proxy_url("127.0.0.1:7890"), "http://127.0.0.1:7890");
+        assert_eq!(normalize_proxy_url("socks5h://127.0.0.1:7890"), "socks5h://127.0.0.1:7890");
+        assert_eq!(
+            split_proxy_credentials("http://u:p@127.0.0.1:3128"),
+            ("http://127.0.0.1:3128".to_string(), Some(("u".to_string(), "p".to_string())))
+        );
+        assert_eq!(
+            split_proxy_credentials("http://127.0.0.1:3128"),
+            ("http://127.0.0.1:3128".to_string(), None)
+        );
+        assert_eq!(curl_quote("a\"b\\c"), "a\\\"b\\\\c");
     }
 
     #[test]
@@ -523,7 +665,7 @@ mod tests {
         assert!(matches!(c.manual_state(), ManualState::UpToDate));
 
         let mut c = UpdateChecker::new();
-        *c.manual_slot.lock().unwrap() = Some(CheckResult::Failed { via_proxy: false });
+        *c.manual_slot.lock().unwrap() = Some(CheckResult::Failed);
         c.tick(&ctx, rt.handle());
         assert!(matches!(c.manual_state(), ManualState::Failed));
     }

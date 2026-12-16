@@ -48,10 +48,9 @@ fn load_city() -> Option<maxminddb::Reader<Vec<u8>>> {
     let gz = crate::imgprev::download(REMOTE_URL, 64 * 1024 * 1024).ok()?;
     let mut mmdb = Vec::new();
     flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut mmdb).ok()?;
-    let reader = maxminddb::Reader::from_source(mmdb.clone()).ok()?;
-    // 缓存失败不影响本次查询
+    // 先写盘再 move 进 Reader，避免 clone 出第二份 ~60MB 数据
     let _ = std::fs::write(&cache, &mmdb);
-    Some(reader)
+    maxminddb::Reader::from_source(mmdb).ok()
 }
 
 /// 本地 ASN 库（远程不可用时的回落）。

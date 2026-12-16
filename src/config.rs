@@ -493,10 +493,15 @@ pub fn load() -> Settings {
         }
     }
     let mut s = match std::fs::read_to_string(&path) {
-        Ok(txt) => serde_json::from_str::<Settings>(&txt).unwrap_or_else(|e| {
-            eprintln!("配置文件格式错误({e})，已使用默认配置：{}", path.display());
-            Settings::default()
-        }),
+        Ok(txt) => match serde_json::from_str::<Settings>(&txt) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("配置文件格式错误({e})，已使用默认配置：{}", path.display());
+                // 保留损坏原文，避免后续保存直接覆盖用户配置
+                let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+                Settings::default()
+            }
+        },
         Err(_) => Settings::default(),
     };
     // 归一化：把站点引用到的分组补进 groups（保留用户创建的空分组）
@@ -558,7 +563,16 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(s).unwrap())
+    let data = serde_json::to_string_pretty(s).unwrap();
+    // 原子写：先写临时文件再改名，避免崩溃/断电写坏配置
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &data)?;
+    if std::fs::rename(&tmp, &path).is_err() {
+        // rename 失败（如目标被占用）时退回直接覆盖
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&path, &data)?;
+    }
+    Ok(())
 }
 
 /// 解析 fterm 风格的转义记法：`^M`=0x0D、`^[`=0x1B、`^@`=0x00、`^^`=字面 `^`，

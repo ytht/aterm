@@ -850,6 +850,7 @@ impl IacStripper {
 pub struct ChunkDecoder {
     dec: encoding_rs::Decoder,
     carry: Vec<u8>,
+    buf: Vec<u8>,
     uao: Option<crate::uao::UaoDecoder>,
 }
 
@@ -858,6 +859,7 @@ impl ChunkDecoder {
         ChunkDecoder {
             dec: codec_for(enc).new_decoder(),
             carry: Vec::new(),
+            buf: Vec::new(),
             uao: if enc == CharEncoding::Big5 {
                 Some(crate::uao::UaoDecoder::new())
             } else {
@@ -873,7 +875,9 @@ impl ChunkDecoder {
         }
         let mut src = std::mem::take(&mut self.carry);
         src.extend_from_slice(bytes);
-        let mut buf = vec![0u8; src.len() * 3 + 16];
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        buf.resize(src.len() * 3 + 16, 0);
         let mut pos = 0usize;
         let mut used = 0usize;
         loop {
@@ -895,29 +899,84 @@ impl ChunkDecoder {
             }
         }
         if pos < src.len() {
-            self.carry = src[pos..].to_vec();
+            self.carry.clear();
+            self.carry.extend_from_slice(&src[pos..]);
         }
         buf.truncate(used);
-        String::from_utf8_lossy(&buf).into_owned()
+        let out = String::from_utf8_lossy(&buf).into_owned();
+        self.buf = buf;
+        out
     }
-
 }
 
 // ------------------------------------------------------------ SSH
 
 struct SshHandler {
     term: Arc<Mutex<Term>>,
+    host: String,
+    port: u16,
+}
+
+/// exe 同目录 known_hosts 文件路径。
+fn known_hosts_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("known_hosts")
+}
+
+/// TOFU 校验：首次见到的主机密钥写入 known_hosts 并信任；
+/// 已有记录但密钥不一致则拒绝（防中间人）。写入失败不影响本次连接。
+fn verify_host_key(host: &str, port: u16, openssh: &str) -> bool {
+    let key = openssh.lines().next().unwrap_or("").trim();
+    if key.is_empty() {
+        return false;
+    }
+    let tag = format!("[{host}]:{port}");
+    let prefix = format!("{tag} ");
+    let path = known_hosts_path();
+    let txt = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut found = false;
+    for line in txt.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            found = true;
+            if rest.trim() == key {
+                return true;
+            }
+        }
+    }
+    if found {
+        return false;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{tag} {key}");
+    }
+    true
 }
 
 impl russh::client::Handler for SshHandler {
     type Error = russh::Error;
 
-    /// TOFU：首见主机密钥直接接受。
+    /// 持久化 TOFU：首见记录，之后校验主机密钥。
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let Ok(openssh) = server_public_key.public_key().to_openssh() else {
+            return Ok(false);
+        };
+        if verify_host_key(&self.host, self.port, &openssh) {
+            return Ok(true);
+        }
+        if let Ok(mut t) = self.term.lock() {
+            let _ = t.feed_chars(
+                "主机密钥与 known_hosts 记录不一致，已拒绝连接（若确认服务器更换密钥，请删除 exe 同目录 known_hosts 中对应行）\r\n",
+            );
+        }
+        Ok(false)
     }
 
     async fn auth_banner(
@@ -947,7 +1006,11 @@ async fn ssh_run(
         inactivity_timeout: Some(Duration::from_secs(120)),
         ..Default::default()
     });
-    let handler = SshHandler { term: term.clone() };
+    let handler = SshHandler {
+        term: term.clone(),
+        host: site.host.clone(),
+        port: site.port,
+    };
     let mut handle = russh::client::connect_stream(config, stream, handler)
         .await
         .map_err(|e| io::Error::other(format!("SSH 握手失败：{e}")))?;
