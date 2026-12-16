@@ -3068,6 +3068,13 @@ fn host_ok(h: &str) -> bool {
     })
 }
 
+/// B 站 BV 号：`BV1` 开头共 12 位 ASCII 字母数字（如 BV1a9mmztEsa）。
+fn is_bv_code(s: &str) -> bool {
+    s.len() == 12
+        && s.starts_with("BV1")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// 不带协议的 URL 候选：host[:port][/path][?query]，host 须含点（或 localhost/纯IP）。
 fn bare_url_candidate(tok: &str) -> Option<String> {
     let end = tok.find(['/', '?', '#']).unwrap_or(tok.len());
@@ -3150,6 +3157,15 @@ pub fn url_at(line: &str, col: usize) -> Option<(String, UrlAction)> {
     }
     if lower.contains("://") {
         return None; // 其它协议不处理
+    }
+    // B 站 BV 号 → 直接打开视频页
+    if is_bv_code(&token) {
+        return Some((
+            token.clone(),
+            UrlAction::Browser(format!(
+                "https://www.bilibili.com/video/{token}/?from=www.aterm.net"
+            )),
+        ));
     }
     if let Some(bare) = bare_url_candidate(&token) {
         if is_bare_ipv4(&bare) {
@@ -3617,6 +3633,24 @@ mod tests {
         assert!(url_at("ftp://example.com", 5).is_none()); // 其它协议不处理
         assert!(url_at("   ", 1).is_none());
         assert!(url_at("abc", 99).is_none());
+    }
+
+    #[test]
+    fn url_bv_code_browser() {
+        let line = "推荐视频 BV1a9mmztEsa 很好看";
+        let col = line.chars().position(|c| c == 'B').unwrap() + 4;
+        let (tok, act) = url_at(line, col).unwrap();
+        assert_eq!(tok, "BV1a9mmztEsa");
+        assert_eq!(
+            act,
+            UrlAction::Browser(
+                "https://www.bilibili.com/video/BV1a9mmztEsa/?from=www.aterm.net".into()
+            )
+        );
+        // 非 BV 形态不识别
+        assert!(url_at("BV123", 2).is_none());
+        assert!(url_at("BV1a9mmztEsab", 2).is_none());
+        assert!(url_at("bv1a9mmztEsa", 2).is_none());
     }
 
     #[test]
