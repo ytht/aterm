@@ -126,7 +126,7 @@ pub fn spawn(
     }));
     let status = Arc::new(Mutex::new(Status {
         phase: Phase::Connecting,
-        msg: format!("连接 {}:{} …", site.host, site.port),
+        msg: "连接中…".into(),
     }));
     let (tx, rx_cmd) = mpsc::unbounded_channel::<Cmd>();
     let (mtx, rx) = mpsc::unbounded_channel::<UiMsg>();
@@ -303,9 +303,7 @@ async fn run(
                 .unwrap_or(false);
             if silent && alive {
                 if let Ok(mut s) = s2.lock() {
-                    s.msg = format!(
-                        "代理隧道已建立，但 {hp} 无响应：请检查代理线路/分流规则能否访问该站"
-                    );
+                    s.msg = "代理隧道已建立，但无响应：请检查代理线路/分流规则能否访问该站".into();
                 }
                 let _ = m2.send(UiMsg::Note(format!(
                     "经代理连接 {hp} 已建立隧道但收不到数据，通常是代理出口无法访问该站点"
@@ -324,7 +322,7 @@ async fn run(
     set_status(
         &status,
         Phase::Connected,
-        format!("已连接 {}:{}", site.host, site.port),
+        "已连接".into(),
     );
 
     let mut inbuf = vec![0u8; 16384];
@@ -1064,7 +1062,7 @@ async fn ssh_run(
     set_status(
         &status,
         Phase::Connected,
-        format!("已连接 SSH {}:{}", site.host, site.port),
+        "已连接 SSH".into(),
     );
     // 连接后命令：shell 就绪即发，早于任何账号输入
     if !site.autologin.post_connect.is_empty() {
