@@ -170,7 +170,10 @@ mod tests {
     fn tampered_cipher_yields_empty() {
         let c = encrypt("secret");
         let mut bad = c.clone();
-        bad.replace_range(10..11, "A");
+        // 确保替换成与原文不同的字符（原字符可能恰好是 'A'，否则密文未变会偶发失败）
+        let repl = if c.as_bytes()[10] == b'A' { "B" } else { "A" };
+        bad.replace_range(10..11, repl);
+        assert_ne!(bad, c);
         assert_eq!(decrypt(&bad), "");
     }
 }
