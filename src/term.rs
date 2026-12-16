@@ -16,6 +16,11 @@ pub const F_REVERSE: u8 = 32;
 pub const F_HIDDEN: u8 = 64;
 pub const F_STRIKE: u8 = 128;
 
+/// 转义序列缓冲上限：防止异常/恶意远端无限累积 OSC/CSI 参数。
+const OSC_MAX: usize = 4096;
+const PARAM_MAX: usize = 64;
+const INTER_MAX: usize = 16;
+
 /// 单元格颜色：保留 ANSI16 语义（配合调色板可切换），同时支持 256 色与真彩色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
@@ -29,16 +34,6 @@ pub enum Color {
 impl Default for Color {
     fn default() -> Self {
         Color::Pallet(7) // silver，与 fterm PALETTE0 默认前景一致
-    }
-}
-
-impl Color {
-    /// 若为标准 16 色调色板色，返回其索引；否则 None。
-    pub fn pallet_idx(&self) -> Option<u8> {
-        match *self {
-            Color::Pallet(i) => Some(i),
-            _ => None,
-        }
     }
 }
 
@@ -195,14 +190,6 @@ pub struct Term {
     priv_char: Option<char>,
     inter: Vec<char>,
     osc_buf: String,
-    utf8_esc_seen: bool,
-
-    // 保存的状态（用于 DECRC/DECSC 与 alt screen 切换）
-    saved_wrap_pending: bool,
-    saved_margin_top: usize,
-    saved_margin_bot: usize,
-    saved_margin_left: usize,
-    saved_margin_right: usize,
 
     pub modes_dec: HashSet<u16>,
 }
@@ -244,7 +231,7 @@ impl Term {
             margin_top: 0,
             margin_bot: (rows as usize) - 1,
             margin_left: 0,
-            margin_right: (rows as usize) * 0 + (cols as usize) - 1,
+            margin_right: (cols as usize) - 1,
             pen: Attr::default(),
             cursor_visible: true,
             cursor_style: CursorStyle::Block,
@@ -271,12 +258,6 @@ impl Term {
             priv_char: None,
             inter: Vec::new(),
             osc_buf: String::new(),
-            utf8_esc_seen: false,
-            saved_wrap_pending: false,
-            saved_margin_top: 0,
-            saved_margin_bot: (rows as usize) - 1,
-            saved_margin_left: 0,
-            saved_margin_right: (cols as usize) - 1,
             modes_dec: HashSet::new(),
         };
         t.reset(true);
@@ -291,16 +272,14 @@ impl Term {
         }
     }
 
+    #[cfg(test)]
     pub fn scrollback_len(&self) -> usize {
         self.scrollback.len()
     }
 
+    #[cfg(test)]
     pub fn scrollback_line(&self, i: usize) -> Option<&Line> {
         self.scrollback.get(i).map(|a| a.as_ref())
-    }
-
-    pub fn clear_scrollback(&mut self) {
-        self.scrollback.clear();
     }
 
     /// 硬复位（RST / 重连）。soft=false 时同时清空回滚缓冲。
@@ -349,40 +328,7 @@ impl Term {
         ]
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
-        let cols = cols.max(20) as usize;
-        let rows = rows.max(6) as usize;
-        if cols == self.cols as usize && rows == self.rows as usize {
-            return;
-        }
-        for l in self.lines.iter_mut() {
-            l.resize(cols, Cell::default());
-        }
-        while self.lines.len() < rows {
-            self.lines.push(vec![Cell::default(); cols]);
-        }
-        while self.lines.len() > rows {
-            self.lines.remove(0);
-        }
-        if let Some(al) = self.alt_lines.as_mut() {
-            for l in al.iter_mut() {
-                l.resize(cols, Cell::default());
-            }
-            while al.len() < rows {
-                al.push(vec![Cell::default(); cols]);
-            }
-            while al.len() > rows {
-                al.remove(0);
-            }
-        }
-        self.cols = cols as u16;
-        self.rows = rows as u16;
-        self.margin_right = cols - 1;
-        self.margin_bot = rows - 1;
-        self.cx = self.cx.min(cols - 1);
-        self.cy = self.cy.min(rows - 1);
-    }
-
+    #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
         let mut ev = Vec::new();
         for &b in bytes {
@@ -392,14 +338,19 @@ impl Term {
     }
 
     /// 顶层入口：喂入已经解码好的字符（BBS 的 GBK/UTF8 解码在 net.rs 完成）。
-    /// ASCII（含全部控制字符）走状态机，非 ASCII 仅在 Ground 状态直接打印。
+    /// ASCII（含全部控制字符）走状态机；非 ASCII 在 Ground 直接打印，
+    /// 在 OSC 里继续累积（窗口标题/超链接可含中文），其它状态忽略。
     pub fn feed_chars(&mut self, text: &str) -> Vec<Event> {
         let mut ev = Vec::new();
         for ch in text.chars() {
             if ch < '\u{80}' {
                 self.step(ch as u8, &mut ev);
-            } else if self.st == State::Ground {
-                self.print_char(ch, &mut ev);
+            } else {
+                match self.st {
+                    State::Ground => self.print_char(ch, &mut ev),
+                    State::Osc if self.osc_buf.len() < OSC_MAX => self.osc_buf.push(ch),
+                    _ => {}
+                }
             }
         }
         ev
@@ -455,6 +406,30 @@ impl Term {
         }
     }
 
+    /// 覆盖宽字符的任意一半时，把另一半清成空格，避免残留孤儿 wide/cont 标记。
+    fn break_wide_at(&mut self, row: usize, col: usize) {
+        let cols = self.cols as usize;
+        if col >= cols || row >= self.lines.len() {
+            return;
+        }
+        let cell = self.lines[row][col];
+        if cell.wide && col + 1 < cols {
+            self.lines[row][col + 1] = Cell {
+                ch: ' ',
+                attr: cell.attr,
+                wide: false,
+                cont: false,
+            };
+        } else if cell.cont && col > 0 {
+            self.lines[row][col - 1] = Cell {
+                ch: ' ',
+                attr: cell.attr,
+                wide: false,
+                cont: false,
+            };
+        }
+    }
+
     fn print_char(&mut self, ch: char, _ev: &mut Vec<Event>) {
         // CJK 宽度：中文/制表符/块元素=2，ASCII=1（与 fterm 的 CP936 全角一致）
         let w = UnicodeWidthChar::width_cjk(ch).unwrap_or(1).max(1);
@@ -473,6 +448,7 @@ impl Term {
                 // 避免后续绝对定位内容整体错位（BBS 行尾竖条根因）
                 let row = self.cy.min(self.lines.len() - 1);
                 let col = self.cx.min(self.cols as usize - 1);
+                self.break_wide_at(row, col);
                 let attr = self.effective_attr();
                 self.lines[row][col] = Cell { ch, attr, wide: false, cont: false };
                 self.cx = col + 1;
@@ -488,6 +464,10 @@ impl Term {
         }
         let row = self.cy.min(self.lines.len() - 1);
         let col = self.cx.min(self.cols as usize - 1);
+        self.break_wide_at(row, col);
+        if w >= 2 && col + 1 < self.cols as usize {
+            self.break_wide_at(row, col + 1);
+        }
         let attr = self.effective_attr();
         if w >= 2 {
             self.lines[row][col] = Cell {
@@ -562,18 +542,6 @@ impl Term {
             nx += 1;
         }
         self.cx = nx.min(self.cols as usize - 1);
-        self.wrap_pending = false;
-    }
-
-    fn tab_back(&mut self) {
-        if self.cx == 0 {
-            return;
-        }
-        let mut nx = self.cx - 1;
-        while nx > 0 && !self.tabstop(nx) {
-            nx -= 1;
-        }
-        self.cx = nx;
         self.wrap_pending = false;
     }
 
@@ -911,7 +879,7 @@ impl Term {
             }
             b' ' | b'!' => {
                 self.inter.clear();
-                self.inter.push(b as char);
+                self.push_inter(b as char);
                 self.st = State::EscInt;
             }
             _ => {
@@ -954,7 +922,7 @@ impl Term {
             ev.push(Event::Title);
         } else if b == 0x1b {
             self.st = State::Soc;
-        } else {
+        } else if self.osc_buf.len() < OSC_MAX {
             self.osc_buf.push(b as char);
         }
     }
@@ -1008,14 +976,14 @@ impl Term {
                 if !self.has_param && self.params.is_empty() {
                     self.priv_char = Some(b as char);
                 } else {
-                    self.inter.push(b as char);
+                    self.push_inter(b as char);
                 }
             }
             b' '..=b'/' if b != b' ' => {
-                self.inter.push(b as char);
+                self.push_inter(b as char);
             }
             b' ' => {
-                self.inter.push(' ');
+                self.push_inter(' ');
             }
             _ => {
                 self.push_param();
@@ -1025,7 +993,18 @@ impl Term {
         }
     }
 
+    fn push_inter(&mut self, c: char) {
+        if self.inter.len() < INTER_MAX {
+            self.inter.push(c);
+        }
+    }
+
     fn push_param(&mut self) {
+        if self.params.len() >= PARAM_MAX {
+            self.cur_param = 0;
+            self.has_param = false;
+            return;
+        }
         if self.has_param {
             self.params.push(self.cur_param as i32);
             self.cur_param = 0;
@@ -1351,21 +1330,6 @@ impl Term {
         self.tail_text(self.lines.len())
     }
 
-    pub fn mouse_report(&self, btn: u8, col: usize, row: usize, pressed: bool) -> Option<Vec<u8>> {
-        match self.mouse_mode {
-            MouseMode::Off => None,
-            m => {
-                let _ = m;
-                if self.modes_dec.contains(&1006) {
-                    let code = if pressed { btn } else { btn + 64 };
-                    Some(format!("\x1b[<{};{};{}{}", code, col + 1, row + 1, if pressed { "M" } else { "m" }).into_bytes())
-                } else {
-                    let cb = 32 + btn + if pressed { 0 } else { 3 };
-                    Some(vec![0x1b, b'[', b'M', (cb + 32) as u8, (col + 32) as u8, (row + 32) as u8])
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1721,5 +1685,58 @@ mod tests {
         if let Event::Send(b) = &ev[0] {
             assert!(b.starts_with(b"\x1b["));
         }
+    }
+
+    #[test]
+    fn osc_title_with_chinese() {
+        // 非 ASCII 在 OSC 状态不再被丢弃：中文标题可正常写入
+        let mut t = mk();
+        let ev = t.feed_chars("\x1b]0;水木社区 - 首页\x07");
+        assert_eq!(ev, vec![Event::Title]);
+        assert_eq!(t.title, "水木社区 - 首页");
+        // 未结束的 OSC 超过上限后不再增长
+        let mut t2 = mk();
+        let big = format!("\x1b]0;{}\x07", "长".repeat(5000));
+        let _ = t2.feed_chars(&big);
+        assert!(t2.title.chars().count() <= OSC_MAX);
+    }
+
+    #[test]
+    fn csi_params_capped() {
+        // 大量分号参数不会无限增长
+        let mut t = mk();
+        let mut s = String::from("\x1b[");
+        s.push_str(&";".repeat(500));
+        s.push('m');
+        let _ = t.feed_chars(&s);
+        assert!(t.params.len() <= PARAM_MAX);
+        assert_eq!(t.st, State::Ground);
+    }
+
+    #[test]
+    fn overwrite_wide_char_clears_partner() {
+        // 窄字符覆盖宽字符左半：右半 cont 必须清掉
+        let mut t = mk();
+        t.feed_chars("中");
+        assert!(t.lines[0][0].wide && t.lines[0][1].cont);
+        t.feed_chars("\x1b[1;1Ha");
+        assert_eq!(t.lines[0][0].ch, 'a');
+        assert!(!t.lines[0][0].wide);
+        assert!(!t.lines[0][1].cont);
+        // 窄字符覆盖宽字符右半：左半 wide 必须清掉
+        let mut t2 = mk();
+        t2.feed_chars("中");
+        t2.feed_chars("\x1b[1;2Hb");
+        assert_eq!(t2.lines[0][1].ch, 'b');
+        assert!(!t2.lines[0][0].wide);
+        assert_eq!(t2.lines[0][0].ch, ' ');
+        // 宽字符覆盖另一个宽字符的右半：右侧孤儿 cont 清掉
+        let mut t3 = mk();
+        t3.feed_chars("中文");
+        t3.feed_chars("\x1b[1;2H你");
+        assert_eq!(t3.lines[0][1].ch, '你');
+        assert!(t3.lines[0][1].wide);
+        assert!(t3.lines[0][2].cont);
+        assert!(!t3.lines[0][3].cont);
     }
 }

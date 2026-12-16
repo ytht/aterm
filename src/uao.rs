@@ -110,7 +110,8 @@ impl UaoDecoder {
         out
     }
 
-    /// 流结束时收尾未配对的字节。
+    /// 流结束时收尾未配对的字节（仅测试用）。
+    #[cfg(test)]
     pub fn finish(&mut self) -> String {
         if self.lead.take().is_some() { "\u{FFFD}".into() } else { String::new() }
     }

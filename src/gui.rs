@@ -36,7 +36,6 @@ pub struct Tab {
     pub press_at: Option<DocPos>,
     pub dragging: bool,
     pub ime_preedit: String,
-    pub menu_at: Option<Pos2>,
 }
 
 impl Tab {
@@ -52,7 +51,6 @@ impl Tab {
             press_at: None,
             dragging: false,
             ime_preedit: String::new(),
-            menu_at: None,
         }
     }
 }
@@ -95,7 +93,7 @@ pub struct App {
     pub edit_original_name: Option<String>,
     /// 从站点编辑进入代理编辑时的返回目标（None = 从设置进入）
     pub proxy_return: Option<Dlg>,
-    /// 站点编辑关闭后的返回界面（从地址簿打开则回地址簿）
+    /// 站点编辑关闭后的返回界面（地址簿进入则回地址簿，否则回终端）
     pub site_return: Dlg,
     /// 宏匹配缓冲：最近输入的字节，用于匹配多字节触发序列
     macro_buf: Vec<u8>,
@@ -130,8 +128,8 @@ pub struct App {
     macros_global: bool,
     /// 托盘图标（创建失败时为 None，此时关闭仍按原逻辑退出）
     tray: Option<tray_icon::TrayIcon>,
-    /// 窗口是否已隐藏到托盘
-    hidden: bool,
+    /// 当前已设置的窗口标题（随终端 OSC 标题同步）
+    win_title: String,
     /// 上一次悬停命中的 URL token（变化即重新计时）
     hover_tok: String,
     /// 当前 token 的悬停起始时刻
@@ -215,7 +213,7 @@ impl App {
             pre_max_font_size: 0.0,
             macros_global: true,
             tray: None,
-            hidden: false,
+            win_title: "ATerm".into(),
             hover_tok: String::new(),
             hover_since: 0.0,
             hover_ip: None,
@@ -472,6 +470,19 @@ impl App {
             self.center_wait_frames = 60; // 约 1 秒兜底：尺寸迟迟不到位也居中
             ctx.request_repaint();
         }
+        // 托盘菜单「退出 ATerm」：全局 handler 置位信号，这里走正常退出流程
+        // （保存配置 → 关闭所有连接 → 摘托盘 → 关窗），不再 process::exit 硬退。
+        if TRAY_QUIT.swap(false, Ordering::SeqCst) {
+            let _ = config::save(&self.cfg);
+            for t in &self.tabs {
+                if let Some(c) = &t.conn {
+                    c.send(Cmd::Close);
+                }
+            }
+            self.tray = None; // 摘掉托盘，handle_close 不再隐藏窗口
+            self.quit_armed = true; // 跳过「仍有活动连接」二次确认
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // 窗口最大化 → 字号自动 20、立刻生效；还原 → 恢复最大化前字号
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         if maximized != self.was_maximized {
@@ -499,7 +510,6 @@ impl App {
             t.font_size = 20.0;
         }
         self.update_metrics();
-        self.handle_tray_events(&ctx);
         self.handle_close(&ctx);
 
         // 把窗口移到屏幕正中：
@@ -610,6 +620,7 @@ impl App {
             self.tabs[idx] = tab;
         });
         self.term_rect = rect;
+        self.sync_window_title(&ctx);
         self.url_hover(&ctx, rect);
 
         // 属性窗口（实时调整字号/编码）
@@ -767,40 +778,21 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 
-    /// 托盘事件：左键/双击图标显示窗口，菜单「退出」真正结束程序。
-    fn handle_tray_events(&mut self, ctx: &egui::Context) {
-        if self.tray.is_none() {
-            return;
+    /// 把活动终端收到的 OSC 标题同步到窗口标题（无标题时显示 "ATerm"）。
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let term_title = self
+            .active_conn()
+            .and_then(|c| c.term.lock().ok().map(|t| t.title.clone()))
+            .unwrap_or_default();
+        let desired = if term_title.is_empty() {
+            "ATerm".to_string()
+        } else {
+            format!("{term_title} - ATerm")
+        };
+        if desired != self.win_title {
+            self.win_title = desired.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired));
         }
-        while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
-            let show = match ev {
-                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => true,
-                TrayIconEvent::DoubleClick { .. } => true,
-                _ => false,
-            };
-            if show {
-                self.show_from_tray(ctx);
-            }
-        }
-        while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            match ev.id.0.as_str() {
-                "show" => self.show_from_tray(ctx),
-                "quit" => {
-                    // 托盘存在时 handle_close 一律隐藏，这里先摘掉托盘再关窗口
-                    self.tray = None;
-                    self.hidden = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn show_from_tray(&mut self, ctx: &egui::Context) {
-        self.hidden = false;
-        restore_main_window();
-        ctx.request_repaint();
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
@@ -814,7 +806,6 @@ impl App {
         if self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             hide_main_window();
-            self.hidden = true;
             self.status_line = "已最小化到系统托盘：单击托盘图标恢复窗口".into();
             return;
         }
@@ -975,13 +966,6 @@ impl App {
         );
     }
 
-    fn rows_visible(&self) -> usize {
-        if self.term_rect.is_negative() {
-            return 24;
-        }
-        ((self.term_rect.height() / self.cell_h).floor() as usize).clamp(1, 400)
-    }
-
     // ---------------------------------------------------- 欢迎页
 
     fn draw_welcome(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -1125,10 +1109,6 @@ impl App {
                 let g = self.ctx.fonts_mut(|f| f.layout_job(job));
                 painter.galley(cr.min, g, Color32::from_rgb(255, 255, 130));
             }
-        }
-
-        if let Some(at) = tab.menu_at.take() {
-            self.show_menu(at);
         }
     }
 
@@ -1276,85 +1256,6 @@ impl App {
             let off = (cell_px - gw).max(0.0) * 0.5;
             painter.galley(pos2(at.x + off, at.y), g, rgb(fg));
         }
-    }
-
-    fn show_menu(&mut self, at: Pos2) {
-        let idx = self.active;
-        let has_sel = self.selection_text(idx).is_some();
-        let sel_text = self.selection_text(idx);
-        let clip = self.read_clipboard();
-        let site = self.tabs.get(idx).map(|t| t.site.clone());
-        let conn = self.tabs.get(idx).and_then(|t| t.conn.clone());
-        let ctx = self.ctx.clone();
-
-        // 0=无 1=复制 2=粘贴 3=清选区 4=重连 5=编辑站点 6=关闭标签
-        let mut action = 0u8;
-        egui::Area::new(egui::Id::new("termmenu"))
-            .fixed_pos(at)
-            .order(egui::Order::Foreground)
-            .show(&ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    if ui
-                        .add_enabled(has_sel, egui::Button::new("复制选区"))
-                        .clicked()
-                    {
-                        action = 1;
-                        ui.close();
-                    }
-                    if ui.button("粘贴").clicked() {
-                        action = 2;
-                        ui.close();
-                    }
-                    if ui.button("清除选区").clicked() {
-                        action = 3;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("断线重连").clicked() {
-                        action = 4;
-                        ui.close();
-                    }
-                    if ui.button("站点编辑…").clicked() {
-                        action = 5;
-                        ui.close();
-                    }
-                });
-            });
-
-        match action {
-            1 => {
-                if let Some(t) = sel_text {
-                    ctx.copy_text(t);
-                }
-            }
-            2 => {
-                if let (Some(c), Some(txt), Some(s)) = (conn, clip, site) {
-                    paste(&c, &txt, &s, self.ansi_paste);
-                }
-            }
-            3 => {
-                if let Some(t) = self.tabs.get_mut(idx) {
-                    t.sel_anchor = None;
-                    t.sel_head = None;
-                }
-            }
-            4 => self.reconnect_active(),
-            5 => {
-                if let Some(s) = site {
-                    let idx = self.cfg.sites.iter().position(|x| x.name == s.name);
-                    dialogs::edit_site(self, s, idx);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn read_clipboard(&self) -> Option<String> {
-        arboard::Clipboard::new()
-            .ok()?
-            .get_text()
-            .ok()
-            .map(|s| s.replace("\r\n", "\n"))
     }
 
     /// 对话框场景：把 Ctrl+C/X/V 转成剪贴板事件（终端场景不转，直发控制码）。
@@ -1526,7 +1427,9 @@ impl App {
         if let Some(enc) = new_enc {
             if let Some(t) = self.tabs.get_mut(ti) {
                 t.site.encoding = enc;
-                if let Some(c) = &t.conn {
+                if let Some(c) = &mut t.conn {
+                    // 同步 Conn 内的站点副本，状态栏/重连等读到的才是新编码
+                    c.site.encoding = enc;
                     c.send(Cmd::SetEncoding(enc));
                 }
             }
@@ -1617,34 +1520,45 @@ impl App {
                 String::new(),
             ));
         }
+        // 关掉活动标签左侧的标签时，活动下标要跟着前移，否则会切到错误的标签
+        if i < self.active {
+            self.active -= 1;
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
     }
 
+    /// 对指定标签发起重连（不动 self.tabs：feed 期间活动标签被临时取出，
+    /// 必须直接改调用方手里的真实 Tab，否则会作用到占位标签上）。
+    fn reconnect_tab(&mut self, tab: &mut Tab) {
+        let site = tab.site.clone();
+        if site.host.trim().is_empty() {
+            return;
+        }
+        if let Some(c) = &tab.conn {
+            c.send(Cmd::Close);
+        }
+        tab.conn = None;
+        tab.sel_anchor = None;
+        tab.sel_head = None;
+        tab.ime_preedit.clear();
+        let proxy = site.proxy.and_then(|i| self.cfg.proxies.get(i).cloned());
+        tab.conn = Some(net::spawn(&self.rt, site, proxy, 2000));
+        self.status_line = "已发起重连".into();
+    }
+
     pub fn reconnect_active(&mut self) {
         let idx = self.active;
-        let Some(site) = self.tabs.get(idx).map(|t| t.site.clone()) else {
-            return;
-        };
-        if site.host.is_empty() {
+        if idx >= self.tabs.len() {
             return;
         }
-        if let Some(t) = self.tabs.get_mut(idx) {
-            if let Some(c) = &t.conn {
-                c.send(Cmd::Close);
-            }
-            t.conn = None;
-            t.sel_anchor = None;
-            t.sel_head = None;
-            t.ime_preedit.clear();
-        }
-        let proxy = site.proxy.and_then(|i| self.cfg.proxies.get(i).cloned());
-        let conn = net::spawn(&self.rt, site, proxy, 2000);
-        if let Some(t) = self.tabs.get_mut(idx) {
-            t.conn = Some(conn);
-        }
-        self.status_line = "已发起重连".into();
+        let mut tab = std::mem::replace(
+            &mut self.tabs[idx],
+            Tab::new(Site::default(), None, self.cfg.font_size, String::new()),
+        );
+        self.reconnect_tab(&mut tab);
+        self.tabs[idx] = tab;
     }
 
     /// 删除代理，并把站点/活动会话里的下标引用一起重排，避免指向别的代理。
@@ -1759,23 +1673,6 @@ impl App {
         if let Some(c) = self.active_conn() {
             c.send(Cmd::Bytes(out));
         }
-    }
-
-    pub fn selection_text(&self, idx: usize) -> Option<String> {
-        let tab = self.tabs.get(idx)?;
-        let (a, b) = norm_sel(tab.sel_anchor, tab.sel_head)?;
-        if a == b {
-            return None;
-        }
-        let conn = tab.conn.as_ref()?;
-        let t = conn.term.lock().ok()?;
-        let out = if self.ansi_copy {
-            t.ansi_text(a, b)
-        } else {
-            let raw = t.doc_text(a.0, b.0 + 1);
-            crop_rect(&raw, a, b)
-        };
-        if out.is_empty() { None } else { Some(out) }
     }
 
     // ---------------------------------------------------- 输入分发
@@ -1938,10 +1835,7 @@ impl App {
                                 used = true;
                             }
                         }
-                        (PB::Secondary, true) => {
-                            tab.menu_at = Some(*pos);
-                            used = true;
-                        }
+                        // 终端区屏蔽右键菜单：右键不做任何事（其他界面/控件不受影响）
                         _ => {}
                     }
                 }
@@ -2102,9 +1996,10 @@ impl App {
                     }
                 }
                 K::R => {
-                    // 重连改用 Ctrl+Shift+R，避免占用终端的 ^R
+                    // 重连改用 Ctrl+Shift+R，避免占用终端的 ^R。
+                    // 注意：feed 期间 self.tabs[active] 是占位标签，必须用手里真实的 tab。
                     if m.shift {
-                        self.reconnect_active();
+                        self.reconnect_tab(tab);
                         return true;
                     }
                 }
@@ -2193,10 +2088,6 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.ensure_fonts();
         self.tick(ui);
-    }
-
-    fn auto_save_interval(&self) -> Duration {
-        Duration::from_secs(300)
     }
 }
 
@@ -2660,11 +2551,6 @@ pub fn base_seq(key: egui::Key, shift: bool, ss: char) -> Vec<u8> {
     vec![0x1b, ss as u8, letter]
 }
 
-pub fn send_str(conn: &Conn, s: &str, enc: CharEncoding) {
-    let (bytes, _, _) = config::codec_for(enc).encode(s);
-    conn.send(Cmd::Bytes(bytes.into_owned()));
-}
-
 // ---------------------------------------------------- URL 悬停提示
 
 /// 重建某文档行的文本：宽字符补一个空格占位，使字符下标 == 网格列。
@@ -2932,6 +2818,8 @@ pub fn img_zoom_size(natural: Vec2, scale: f32, avail: Vec2) -> Vec2 {
 
 /// 托盘菜单「恢复默认窗口」的跨线程信号（托盘 handler 置位 → egui 主帧消费）。
 static RESET_WINDOW: AtomicBool = AtomicBool::new(false);
+/// 托盘菜单「退出 ATerm」的跨线程信号：主帧收到后走正常退出流程。
+static TRAY_QUIT: AtomicBool = AtomicBool::new(false);
 
 /// 创建托盘图标与右键菜单（失败返回 None，程序退化为原来的关闭即退出）。
 fn create_tray() -> Option<tray_icon::TrayIcon> {
@@ -2971,7 +2859,10 @@ fn create_tray() -> Option<tray_icon::TrayIcon> {
                 RESET_WINDOW.store(true, Ordering::SeqCst);
                 restore_main_window();
             }
-            "quit" => std::process::exit(0),
+            "quit" => {
+                TRAY_QUIT.store(true, Ordering::SeqCst);
+                restore_main_window();
+            }
             _ => {}
         },
     )));

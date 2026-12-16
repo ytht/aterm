@@ -32,21 +32,6 @@ pub enum Dlg {
     UpdateCheck,
 }
 
-/// 由界面菜单调用：把某个站点载入编辑器。idx 为 cfg.sites 中的下标。
-pub fn edit_site(app: &mut App, site: Site, idx: Option<usize>) {
-    // 记住来源：从地址簿打开就回地址簿；其它入口（标签右键）关闭后回终端
-    app.site_return = match app.dlg {
-        Dlg::AddressBook => Dlg::AddressBook,
-        _ => Dlg::None,
-    };
-    app.edit_original_name = Some(site.name.clone());
-    app.draft_site = site;
-    app.dlg = match idx {
-        Some(i) => Dlg::Site(i),
-        None => Dlg::SiteNew,
-    };
-}
-
 pub fn draw(ctx: &egui::Context, app: &mut App) {
     match app.dlg {
         Dlg::None => {}
@@ -578,11 +563,12 @@ fn proxy_editor(ctx: &egui::Context, app: &mut App, idx: Option<usize>) {
 
     if ok {
         let saved_idx = match idx {
-            Some(i) => {
+            Some(i) if i < app.cfg.proxies.len() => {
                 app.cfg.proxies[i] = app.draft_proxy.clone();
                 Some(i)
             }
-            None => {
+            // 下标失效（代理列表已变化）时按新增处理，避免越界 panic
+            _ => {
                 app.cfg.proxies.push(app.draft_proxy.clone());
                 Some(app.cfg.proxies.len().saturating_sub(1))
             }

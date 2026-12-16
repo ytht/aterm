@@ -33,6 +33,8 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// 仅测试用：校验各阶段中文标签。
+    #[cfg(test)]
     pub fn label(self) -> &'static str {
         match self {
             Phase::Connecting => "连接中",
@@ -61,7 +63,6 @@ pub enum Cmd {
     Bytes(Vec<u8>),
     /// 带延时的分段发送（宏中的 ~N 延时）
     Segments(Vec<crate::config::Segment>),
-    Resize(u16, u16),
     /// 运行时切换解码编码（立即生效于当前连接）
     SetEncoding(CharEncoding),
     Close,
@@ -270,6 +271,17 @@ async fn run(
     mut rx_cmd: mpsc::UnboundedReceiver<Cmd>,
     mtx: mpsc::UnboundedSender<UiMsg>,
 ) -> io::Result<()> {
+    // 允许 SSH 站点把主机写成 user@host：先拆出用户名并还原真实主机，
+    // 否则 DNS / SOCKS5 会把含 @ 的整串当主机名解析而连接失败。
+    if site.proto == config::Protocol::Ssh
+        && site.autologin.user.trim().is_empty()
+        && let Some((u, h)) = site.host.split_once('@')
+        && !u.is_empty()
+        && !h.is_empty()
+    {
+        site.autologin.user = u.to_string();
+        site.host = h.to_string();
+    }
     let stream = open_stream(&site.host, site.port, &proxy).await?;
 
     // 经代理时：隧道虽建立，但代理出口到目标可能不通（表现为完全无数据）。
@@ -361,7 +373,6 @@ async fn run(
                         site.encoding = enc;
                         tn.set_encoding(enc);
                     }
-                    Some(Cmd::Resize(cc, rr)) => tn.resize(cc, rr).await?,
                     Some(Cmd::Bytes(b)) => {
                         if !b.is_empty() {
                             al.typing();
@@ -518,7 +529,7 @@ impl AutoLogin {
 
 // ------------------------------------------------------------ Telnet
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 enum TelPhase {
     Negotiating,
     Done,
@@ -536,6 +547,16 @@ pub struct Telnet<W> {
     phase: TelPhase,
     started: std::time::Instant,
     dec: ChunkDecoder,
+    /// 跨包 IAC 解析状态：上一字节是 IAC(255)，等待后续命令字节
+    iac_pending: bool,
+    /// 已收到 WILL/WONT/DO/DONT，等待选项字节
+    iac_opt: Option<u8>,
+    /// 正在 SB 子协商中（跨包）
+    in_sb: bool,
+    /// SB 内上一字节是 IAC
+    sb_iac: bool,
+    /// SB 子协商内容（跨包累积，带上限）
+    sb_buf: Vec<u8>,
 }
 
 impl<W: AsyncRead + AsyncWrite + Unpin + Send> Telnet<W> {
@@ -556,6 +577,11 @@ impl<W: AsyncRead + AsyncWrite + Unpin + Send> Telnet<W> {
             phase: TelPhase::Negotiating,
             started: std::time::Instant::now(),
             dec,
+            iac_pending: false,
+            iac_opt: None,
+            in_sb: false,
+            sb_iac: false,
+            sb_buf: Vec::new(),
         }
     }
 
@@ -593,59 +619,57 @@ impl<W: AsyncRead + AsyncWrite + Unpin + Send> Telnet<W> {
         self.sock.flush().await
     }
 
-    /// 喂入收到的字节：先剥离 IAC 控制序列，余下文本增量解码后送入终端引擎。
+    /// 喂入收到的字节：按带跨包状态的 Telnet 状态机剥离 IAC 控制序列，
+    /// 余下文本增量解码后送入终端引擎。
     async fn on_data(&mut self, data: &[u8]) -> io::Result<()> {
         let mut clean: Vec<u8> = Vec::with_capacity(data.len());
-        let mut i = 0usize;
-        while i < data.len() {
-            if data[i] != 255 {
-                clean.push(data[i]);
-                i += 1;
+        for &b in data {
+            // 1) SB 子协商内部：整段吞掉直到 IAC SE（可跨包）
+            if self.in_sb {
+                if self.sb_iac {
+                    self.sb_iac = false;
+                    if b == 240 {
+                        let sub = std::mem::take(&mut self.sb_buf);
+                        self.in_sb = false;
+                        self.handle_sub(&sub).await?;
+                    } else if b == 255 {
+                        if self.sb_buf.len() < 1024 {
+                            self.sb_buf.push(255);
+                        }
+                    } // 其它 IAC 命令忽略
+                } else if b == 255 {
+                    self.sb_iac = true;
+                } else if self.sb_buf.len() < 1024 {
+                    self.sb_buf.push(b);
+                }
                 continue;
             }
-            if i + 1 >= data.len() {
-                break; // 跨包的 IAC，丢弃这半个（极少见）
+            // 2) WILL/WONT/DO/DONT 后等待选项字节（可跨包）
+            if let Some(cmd) = self.iac_opt.take() {
+                self.handle_iac(cmd, b).await?;
+                continue;
             }
-            match data[i + 1] {
-                255 => {
-                    clean.push(255);
-                    i += 2;
-                }
-                250 => {
-                    let mut j = i + 2;
-                    let mut sub = Vec::new();
-                    let mut closed = false;
-                    while j + 1 < data.len() {
-                        if data[j] == 255 && data[j + 1] == 240 {
-                            closed = true;
-                            break;
-                        }
-                        sub.push(data[j]);
-                        j += 1;
+            // 3) 已见 IAC，解析后续命令字节
+            if self.iac_pending {
+                self.iac_pending = false;
+                match b {
+                    255 => clean.push(255), // IAC IAC = 字面 0xFF
+                    250 => {
+                        self.in_sb = true;
+                        self.sb_iac = false;
+                        self.sb_buf.clear();
                     }
-                    if closed {
-                        self.handle_sub(&sub).await?;
-                        i = j + 2;
-                    } else {
-                        i = data.len();
-                    }
+                    251..=254 => self.iac_opt = Some(b),
+                    // 240 SE / 241 NOP / 242 DM / 246 AYT 等均为两字节命令，忽略
+                    _ => {}
                 }
-                251 | 252 | 253 | 254 => {
-                    if i + 2 < data.len() {
-                        let cmd = data[i + 1];
-                        let o = data[i + 2];
-                        self.handle_iac(cmd, o).await?;
-                        i += 3;
-                    } else {
-                        i = data.len();
-                    }
-                }
-                242 => {
-                    i += 3;
-                } // 带数据的命令，保守跳过
-                _ => {
-                    i += 2;
-                }
+                continue;
+            }
+            // 4) 普通数据 / IAC 起始
+            if b == 255 {
+                self.iac_pending = true;
+            } else {
+                clean.push(b);
             }
         }
 
@@ -749,16 +773,6 @@ impl<W: AsyncRead + AsyncWrite + Unpin + Send> Telnet<W> {
         self.send_sub(&p).await
     }
 
-    async fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
-        {
-            let mut t = self.term.lock().map_err(|_| io::Error::other("lock"))?;
-            if t.cols == cols && t.rows == rows {
-                return Ok(());
-            }
-            t.resize(cols, rows);
-        }
-        self.send_naws().await
-    }
 }
 
 // ------------------------------------------------------------ 编码
@@ -768,6 +782,7 @@ impl<W: AsyncRead + AsyncWrite + Unpin + Send> Telnet<W> {
 /// BBS 输出以行为单位、且 16KB 缓冲足够容纳整行，因此这里不做跨包续接：
 /// 若尾部出现半个多字节字符，退化为 GBK/Big5 的容错解码（encoding_rs 会用
 /// U+FFFD 替换，下一行重新同步）。
+#[cfg(test)]
 pub fn decode_gbk(enc: &'static encoding_rs::Encoding, bytes: &[u8]) -> String {
     let (cow, _, _) = enc.decode(bytes);
     cow.into_owned()
@@ -886,17 +901,6 @@ impl ChunkDecoder {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    /// 流结束时强制收尾。
-    pub fn finish(&mut self) -> String {
-        if let Some(uao) = &mut self.uao {
-            return uao.finish();
-        }
-        let src = std::mem::take(&mut self.carry);
-        let mut buf = vec![0u8; src.len() * 3 + 16];
-        let (_res, _r, w, _e) = self.dec.decode_to_utf8(&src, &mut buf, true);
-        buf.truncate(w);
-        String::from_utf8_lossy(&buf).into_owned()
-    }
 }
 
 // ------------------------------------------------------------ SSH
@@ -948,15 +952,10 @@ async fn ssh_run(
         .await
         .map_err(|e| io::Error::other(format!("SSH 握手失败：{e}")))?;
 
-    // 认证：用户名/密码取自站点的自动登录配置（SSH 必须提供）
-    let mut user = site.autologin.user.clone();
+    // 认证：用户名/密码取自站点的自动登录配置（SSH 必须提供；
+    // host 的 user@ 形式已在 run() 连接前拆入 autologin.user）
+    let user = site.autologin.user.clone();
     let pass = site.autologin.pass.clone();
-    // 允许 host 写成 user@host 形式
-    if user.is_empty()
-        && let Some((u, _)) = site.host.split_once('@')
-    {
-        user = u.to_string();
-    }
     if user.is_empty() {
         return Err(io::Error::other(
             "SSH 站点缺少用户名：请在站点设置的自动登录里填写，或把主机写成 user@host",
@@ -1047,12 +1046,16 @@ async fn ssh_run(
                     Some(russh::ChannelMsg::Data { ref data }) => {
                         let clean = iac_strip.feed(data);
                         let text = dec.feed(&clean);
-                        push_text(&term, &text, &site, &mtx);
+                        for b in push_text(&term, &text, &site, &mtx) {
+                            let _ = wr.data_bytes(b).await;
+                        }
                     }
                     Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
                         let clean = iac_strip.feed(data);
                         let text = dec.feed(&clean);
-                        push_text(&term, &text, &site, &mtx);
+                        for b in push_text(&term, &text, &site, &mtx) {
+                            let _ = wr.data_bytes(b).await;
+                        }
                     }
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                         let _ = mtx.send(UiMsg::Note(format!("远端进程退出（{exit_status}）")));
@@ -1068,14 +1071,6 @@ async fn ssh_run(
                     Some(Cmd::SetEncoding(enc)) => {
                         site.encoding = enc;
                         dec = ChunkDecoder::new(enc);
-                    }
-                    Some(Cmd::Resize(cc, rr)) => {
-                        {
-                            let mut t = term.lock().map_err(|_| io::Error::other("lock"))?;
-                            if t.cols == cc && t.rows == rr { continue; }
-                            t.resize(cc, rr);
-                        }
-                        let _ = wr.window_change(cc as u32, rr as u32, (cc * 8) as u32, (rr * 16) as u32).await;
                     }
                     Some(Cmd::Bytes(b)) => {
                         if b.is_empty() { continue; }
@@ -1138,28 +1133,36 @@ fn encode_segments(src: &str, enc: CharEncoding) -> Vec<config::Segment> {
         .collect()
 }
 
+/// 把解码后的文本喂给终端，返回需要写回远端的应答字节
+/// （DA1/DSR 等 Event::Send），由调用方写回各自通道。
 fn push_text(
     term: &Arc<Mutex<Term>>,
     text: &str,
     site: &Site,
     mtx: &mpsc::UnboundedSender<UiMsg>,
-) {
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
     if text.is_empty() {
-        return;
+        return out;
     }
     let mut t = match term.lock() {
         Ok(t) => t,
-        Err(_) => return,
+        Err(_) => return out,
     };
     let evs = t.feed_chars(text);
     drop(t);
     for e in evs {
-        if let crate::term::Event::Bell = e
-            && site.ring_bell
-        {
-            let _ = mtx.send(UiMsg::Bell);
+        match e {
+            crate::term::Event::Bell => {
+                if site.ring_bell {
+                    let _ = mtx.send(UiMsg::Bell);
+                }
+            }
+            crate::term::Event::Send(b) => out.push(b),
+            crate::term::Event::Title => {}
         }
     }
+    out
 }
 
 /// keyboard-interactive：把服务器提出的每个"密码"类问题都用站点密码回答。
@@ -1267,5 +1270,27 @@ mod tests {
         assert_eq!(s.feed(b"garbage\xff\xf0D"), b"D");
         // DO/WONT 等三元组也丢
         assert_eq!(s.feed(b"\xff\xfd\x1f\xff\xfc\x01E"), b"E");
+    }
+
+    #[tokio::test]
+    async fn telnet_iac_cross_packet_state() {
+        let (sock, _peer) = tokio::io::duplex(4096);
+        let site = Site::default();
+        let term = Arc::new(Mutex::new(Term::new(80, 24)));
+        let (mtx, _rx) = mpsc::unbounded_channel();
+        let mut tn = Telnet::new(site, sock, term.clone(), mtx);
+        // IAC 与 WILL/ECHO 选项拆成两包
+        tn.on_data(b"A\xff").await.unwrap();
+        tn.on_data(b"\xfb\x01B").await.unwrap();
+        // IAC IAC 字面 0xFF，随后 DM(ff f2) 是两字节命令，X 是普通数据
+        tn.on_data(b"\xff\xff\xff\xf2X").await.unwrap();
+        // SB TTYPE 子协商跨包，IAC SE 结束后 Y 是普通数据
+        tn.on_data(b"\xff\xfa\x18\x01").await.unwrap();
+        tn.on_data(b"\xff\xf0Y").await.unwrap();
+        let text = term.lock().unwrap().screen_text();
+        assert!(text.contains('A') && text.contains('B'), "split IAC lost: {text:?}");
+        assert!(text.contains('X'), "DM 后数据被吞: {text:?}");
+        assert!(text.contains('Y'), "SB 后数据异常: {text:?}");
+        assert_eq!(tn.phase, TelPhase::Done);
     }
 }

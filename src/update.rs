@@ -59,7 +59,7 @@ enum CheckResult {
     Found(Release),
 }
 
-pub type Slot = Arc<Mutex<Option<CheckResult>>>;
+type Slot = Arc<Mutex<Option<CheckResult>>>;
 
 /// 手动检查（关于窗口「检查更新」按钮）的 UI 状态。
 /// 与后台自动检查隔离：手动检查必须把三种结果都明确反馈给用户。
@@ -87,8 +87,8 @@ pub struct UpdateChecker {
 enum Phase {
     /// 等待到点检查；bool = 下次检查是否走代理。
     Waiting(Instant, bool),
-    /// 后台检查进行中；bool = 本次是否走代理。
-    Checking(bool),
+    /// 后台检查进行中；bool = 本次是否走代理（仅测试断言用）。
+    Checking(#[allow(dead_code)] bool),
     /// 发现新版本，等待用户决定（弹窗打开）。
     Prompt(Release),
     /// 用户已选择下载：本次运行不再检查。
@@ -96,7 +96,8 @@ enum Phase {
 }
 
 impl UpdateChecker {
-    /// 用默认代理（socks5h 127.0.0.1:7890）构造。
+    /// 用默认代理（socks5h 127.0.0.1:7890）构造（仅测试用）。
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::with_proxy(ProxyInfo::default())
     }

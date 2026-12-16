@@ -13,12 +13,6 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub fn default_port(self) -> u16 {
-        match self {
-            Protocol::Telnet => 23,
-            Protocol::Ssh => 22,
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
             Protocol::Telnet => "Telnet",
@@ -43,15 +37,6 @@ impl CharEncoding {
             CharEncoding::Big5 => "Big5",
             CharEncoding::Utf8 => "UTF-8",
             CharEncoding::Latin1 => "ISO-8859-1",
-        }
-    }
-    /// fterm 的 inputconvcode / outputconvcode：0=GB 0x8080 1=Big5 0x8080 2=UTF-8
-    pub fn from_fterm_code(code: i64) -> CharEncoding {
-        match code {
-            1 => CharEncoding::Big5,
-            2 => CharEncoding::Utf8,
-            3 => CharEncoding::Latin1,
-            _ => CharEncoding::Gbk,
         }
     }
 }
@@ -458,15 +443,6 @@ impl Settings {
 }
 
 impl ColorScheme {
-    pub fn fg_rgb(&self) -> [u8; 3] {
-        self.fg
-    }
-    pub fn bg_rgb(&self) -> [u8; 3] {
-        self.bg
-    }
-    pub fn cursor_rgb(&self) -> [u8; 3] {
-        self.cursor
-    }
     pub fn selection_rgb(&self) -> [u8; 3] {
         self.selection
     }
