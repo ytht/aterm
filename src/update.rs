@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const API_URL: &str = "https://api.github.com/repos/ytht/aterm/releases/latest";
+/// 用户选择下载时打开的 Releases 页面。
+pub const DOWNLOAD_PAGE: &str = "https://github.com/ytht/aterm/releases";
 /// 首次检查：启动 30 分钟后。
 const FIRST_DELAY: Duration = Duration::from_secs(30 * 60);
 /// 连接超时/失败：24 小时后再试。

@@ -701,7 +701,7 @@ fn ssh_auth(ctx: &egui::Context, app: &mut App) {
 
 // ------------------------------------------------------------ 更新提示
 
-/// 发现新版本时的询问框：是→默认浏览器打开 exe 直链；否→168 小时后再提醒。
+/// 发现新版本时的询问框：是→默认浏览器打开 GitHub Releases 下载页面；否→168 小时后再提醒。
 fn update_prompt(ctx: &egui::Context, app: &mut App) {
     let Some(rel) = app.update.pending().cloned() else {
         app.dlg = Dlg::None;
@@ -739,7 +739,7 @@ fn update_prompt(ctx: &egui::Context, app: &mut App) {
         });
 
     if yes {
-        let _ = crate::gui::open_external(&rel.url);
+        let _ = crate::gui::open_external(crate::update::DOWNLOAD_PAGE);
         app.update.accept();
         app.dlg = Dlg::None;
     } else if no || !open {

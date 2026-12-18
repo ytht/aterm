@@ -1204,20 +1204,18 @@ impl App {
         let gw = g.rect.width().max(0.01);
         let gh = g.rect.height().max(0.01);
         // 细窄字符拉满会显粗、不拉又显细：按字符取折中系数，居中
-        let thin_factor = match cell.ch {
-            'i' | 'j' | 'l' | 'I' => Some(0.5),
-            't' | 'f' | '[' | ']' => Some(0.6),
-            '|' => Some(0.7),
-            '│' | '║' => Some(0.0), // 竖线不横向拉伸，保持真竖线
-            _ => None,
-        };
+        let thin_factor = char_thin_factor(cell.ch);
         let full_sx = cell_px / gw;
         let sx = match thin_factor {
             Some(k) => 1.0 + (full_sx - 1.0) * k,
             None => full_sx,
         };
         let sy = ch / gh;
-        let off_x = if thin_factor.is_some() { (cell_px - gw * sx).max(0.0) * 0.5 } else { 0.0 };
+        let off_x = if thin_factor.is_some() {
+            (cell_px - gw * sx).max(0.0) * 0.5
+        } else {
+            0.0
+        };
         // 旋转字符：等比缩放到格内，绕格中心转 90°
         let rs = (cell_px / gh).min(ch / gw);
         if rotate || (sx - 1.0).abs() > 0.01 || (sy - 1.0).abs() > 0.01 {
@@ -3093,6 +3091,23 @@ fn bare_url_candidate(tok: &str) -> Option<String> {
     }
 }
 
+/// 个别字符的横向拉伸折中系数（0=不拉伸保持自然宽度，1=拉满单元格宽度）：
+/// 细窄字符拉满会显粗、不拉又显细，按字符取折中值并居中。
+/// 中文引号比英文引号略宽，竖线适当加粗。
+fn char_thin_factor(ch: char) -> Option<f32> {
+    match ch {
+        'i' | 'j' | 'l' | 'I' => Some(0.5),
+        't' | 'f' | '[' | ']' => Some(0.6),
+        '|' => Some(0.7),
+        '“' | '”' => Some(0.55), // 中文双引号：比英文双引号略宽
+        '‘' | '’' => Some(0.45), // 中文单引号：比英文单引号略宽
+        '\'' => Some(0.75),      // 英文单引号略收窄
+        '│' => Some(0.6),        // 竖线加粗（约 2 倍自然宽）
+        '║' => Some(0.0),        // 双竖线不横向拉伸
+        _ => None,
+    }
+}
+
 /// 在行文本中找覆盖列 col 的 URL token，返回 (token, 动作)。
 /// 规则：
 /// - 带协议 http/https → 浏览器；telnet/ssh → ATerm 连接（默认端口 23/22）
@@ -3295,6 +3310,19 @@ pub fn xterm256(i: u8) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn char_thin_factor_overrides() {
+        assert_eq!(char_thin_factor('”'), Some(0.55));
+        assert_eq!(char_thin_factor('“'), Some(0.55));
+        assert_eq!(char_thin_factor('‘'), Some(0.45));
+        assert_eq!(char_thin_factor('’'), Some(0.45));
+        assert_eq!(char_thin_factor('\''), Some(0.75));
+        assert_eq!(char_thin_factor('│'), Some(0.6));
+        assert_eq!(char_thin_factor('"'), None);
+        assert_eq!(char_thin_factor('中'), None);
+        assert_eq!(char_thin_factor('|'), Some(0.7));
+    }
 
     #[test]
     fn paste_bracketed_skips_wrap_for_ansi() {
