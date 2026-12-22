@@ -1,8 +1,9 @@
 [package]
 name = "aterm"
-version = "0.6.6"
+version = "0.6.7"
 edition = "2024"
 description = "ATerm —— 面向 BBS 的 Telnet/SSH 终端客户端"
+license-file = "LICENSE"
 
 [dependencies]
 # 图形界面：只用 glow（OpenGL）后端，绕开 wgpu/naga，编译更快、依赖更少

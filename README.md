@@ -1,5 +1,7 @@
 # ATerm
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 面向传统 BBS 的 Telnet / SSH 终端客户端，用 Rust 编写。纯 Rust 图形界面（egui/eframe，OpenGL 渲染），单文件 exe。
 
 A classic Telnet/SSH terminal client for traditional BBS, written in Rust.
@@ -57,3 +59,7 @@ cargo test
 - 第一次鼠标悬停于IP地址时，会从远程下载IP数据库，用于显示IP所在地
 - 悬停于图片文件链接会自动载入图片，滑动鼠标滚轮放大或缩小图片
 - 地址簿中改名保存会添加新地址，沿用了FTerm的特性
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)：除 Anthropic, PBC 及其关联方外，任何人可自由使用、修改、分发甚至商用，但须保留版权与许可声明；排除条款对下游一并生效。该许可属于 source-available，不是 OSI 认证的开源许可证。
