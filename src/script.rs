@@ -1612,7 +1612,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&src_dir).unwrap();
         let src = src_dir.join("用户脚本.js");
-        std::fs::write(&src, "WScript.Echo(\"中文路径=\" + \"脚本执行完毕\");\n".as_bytes()).unwrap();
+        // 中文结果通过 StatusText 回传（HTTP 桥接用 ASCII 转义，不受控制台代码页影响）；
+        // cscript 重定向输出在非中文系统会按 ANSI 代码页转码，不能用来校验中文。
+        std::fs::write(
+            &src,
+            "ATerm.StatusText = \"中文路径=脚本执行完毕\";\nWScript.Echo(\"ok\");\n".as_bytes(),
+        )
+        .unwrap();
         let prelude = prelude_vbs(port, &token);
         let (run_file, cleanup) = prepare_run(&base, &src, "js", &prelude).unwrap();
         let out = run_wsh(&base, &run_file);
@@ -1620,17 +1626,26 @@ mod tests {
             let _ = std::fs::remove_file(c);
         }
         stop.store(true, Ordering::SeqCst);
+        let logged = log.lock().unwrap().clone();
         let _ = std::fs::remove_dir_all(&base);
-        assert!(out.contains("中文路径=脚本执行完毕"), "{out}");
+        assert!(out.contains("ok"), "{out}");
+        assert!(
+            logged
+                .iter()
+                .any(|(m, _, a)| m == "status_set" && a == "中文路径=脚本执行完毕"),
+            "{logged:?}"
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn wsh_js_utf8_no_bom() {
         // 无 BOM 的 UTF-8 中文脚本：WSH 默认按 ANSI 读会乱码，应自动转 UTF-16
-        let body = "ATerm.StatusText = \"脚本执行完毕\";\nWScript.Echo(\"中文=\" + \"脚本执行完毕\");\n";
+        // 用字符串长度校验解码正确（6 个字符；按 ANSI 误读会得到 18 个字节），
+        // 输出只断言 ASCII，避免非中文系统控制台代码页影响。
+        let body = "ATerm.StatusText = \"脚本执行完毕\";\nWScript.Echo(\"len=\" + \"脚本执行完毕\".length);\n";
         let (out, log) = e2e_bytes("js", body.as_bytes());
-        assert!(out.contains("中文=脚本执行完毕"), "{out}");
+        assert!(out.contains("len=6"), "{out}");
         assert!(
             log.iter().any(|(m, _, a)| m == "status_set" && a == "脚本执行完毕"),
             "{log:?}"
@@ -1640,9 +1655,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn wsh_vbs_utf8_no_bom() {
-        let body = "Option Explicit\r\nATerm.StatusText = \"脚本执行完毕\"\r\nWScript.Echo \"中文=\" & \"脚本执行完毕\"\r\n";
+        let body = "Option Explicit\r\nATerm.StatusText = \"脚本执行完毕\"\r\nWScript.Echo \"len=\" & Len(\"脚本执行完毕\")\r\n";
         let (out, log) = e2e_bytes("vbs", body.as_bytes());
-        assert!(out.contains("中文=脚本执行完毕"), "{out}");
+        assert!(out.contains("len=6"), "{out}");
         assert!(
             log.iter().any(|(m, _, a)| m == "status_set" && a == "脚本执行完毕"),
             "{log:?}"
@@ -1727,28 +1742,23 @@ End Function
     fn wsh_js_e2e() {
         let body = r#"
 WScript.Echo("count=" + ATerm.Count);
-WScript.Echo("status=" + ATerm.StatusText);
-ATerm.StatusText = "新状态 中文";
-WScript.Echo("win=" + ATerm.CurrentWindow.SessionName);
-WScript.Echo("buf=" + ATerm.CurrentWindow.GetBuffer(0));
 WScript.Echo("connected=" + ATerm.CurrentWindow.IsConnected());
 WScript.Echo("cursor=" + ATerm.CurrentWindow.GetCursorX() + "," + ATerm.CurrentWindow.GetCursorY());
-WScript.Echo("sel=" + ATerm.CurrentWindow.GetSelectText());
 ATerm.CurrentWindow.SendData("你好^C\\末尾");
 ATerm.CurrentWindow.SendConvertedData("a^Cb");
-WScript.Echo("dir=" + ATerm.GetDir());
+ATerm.StatusText = "状态=" + ATerm.StatusText + "|win=" + ATerm.CurrentWindow.SessionName + "|buf=" + ATerm.CurrentWindow.GetBuffer(0) + "|sel=" + ATerm.CurrentWindow.GetSelectText() + "|dir=" + ATerm.GetDir();
 ATerm.Delay(10);
 "#;
+        // 中文结果经 StatusText 回传（HTTP 桥接是 ASCII 转义，不受系统控制台代码页影响）
         let (out, log) = e2e("js", body);
         assert!(out.contains("count=2"), "{out}");
-        assert!(out.contains("status=状态OK"), "{out}");
-        assert!(out.contains("win=水木清华"), "{out}");
-        assert!(out.contains("buf=缓冲:0"), "{out}");
         assert!(out.contains("connected=true"), "{out}");
         assert!(out.contains("cursor=7,3"), "{out}");
-        assert!(out.contains("sel=选中的文字"), "{out}");
-        assert!(out.contains("dir=C:\\ATerm"), "{out}");
-        assert!(log.iter().any(|(m, _, a)| m == "status_set" && a == "新状态 中文"), "{log:?}");
+        assert!(
+            log.iter().any(|(m, _, a)| m == "status_set"
+                && a == "状态=状态OK|win=水木清华|buf=缓冲:0|sel=选中的文字|dir=C:\\ATerm"),
+            "{log:?}"
+        );
         assert!(log.iter().any(|(m, _, a)| m == "win_send_data" && a == "你好^C\\末尾"), "{log:?}");
         assert!(log.iter().any(|(m, _, a)| m == "win_send_converted_data" && a == "a^Cb"), "{log:?}");
     }
@@ -1756,16 +1766,16 @@ ATerm.Delay(10);
     #[cfg(windows)]
     #[test]
     fn wsh_vbs_e2e() {
-        let body = "Option Explicit\r\nWScript.Echo \"count=\" & ATerm.Count\r\nWScript.Echo \"status=\" & ATerm.StatusText\r\nATerm.StatusText = \"新状态\"\r\nWScript.Echo \"win=\" & ATerm.CurrentWindow.SessionName\r\nWScript.Echo \"buf=\" & ATerm.CurrentWindow.GetBuffer(1)\r\nWScript.Echo \"connected=\" & CStr(ATerm.CurrentWindow.IsConnected())\r\nWScript.Echo \"cursor=\" & ATerm.CurrentWindow.GetCursorX() & \",\" & ATerm.CurrentWindow.GetCursorY()\r\nWScript.Echo \"sel=\" & ATerm.CurrentWindow.GetSelectText()\r\nATerm.CurrentWindow.SendData \"中文\\测试\"\r\nATerm.Delay 10\r\n";
+        let body = "Option Explicit\r\nWScript.Echo \"count=\" & ATerm.Count\r\nWScript.Echo \"connected=\" & CStr(ATerm.CurrentWindow.IsConnected())\r\nWScript.Echo \"cursor=\" & ATerm.CurrentWindow.GetCursorX() & \",\" & ATerm.CurrentWindow.GetCursorY()\r\nATerm.CurrentWindow.SendData \"中文\\测试\"\r\nATerm.StatusText = \"状态=\" & ATerm.StatusText & \"|win=\" & ATerm.CurrentWindow.SessionName & \"|buf=\" & ATerm.CurrentWindow.GetBuffer(1) & \"|sel=\" & ATerm.CurrentWindow.GetSelectText()\r\nATerm.Delay 10\r\n";
         let (out, log) = e2e("vbs", body);
         assert!(out.contains("count=2"), "{out}");
-        assert!(out.contains("status=状态OK"), "{out}");
-        assert!(out.contains("win=水木清华"), "{out}");
-        assert!(out.contains("buf=缓冲:1"), "{out}");
         assert!(out.contains("connected=True"), "{out}");
         assert!(out.contains("cursor=7,3"), "{out}");
-        assert!(out.contains("sel=选中的文字"), "{out}");
-        assert!(log.iter().any(|(m, _, a)| m == "status_set" && a == "新状态"), "{log:?}");
+        assert!(
+            log.iter().any(|(m, _, a)| m == "status_set"
+                && a == "状态=状态OK|win=水木清华|buf=缓冲:1|sel=选中的文字"),
+            "{log:?}"
+        );
         assert!(log.iter().any(|(m, _, a)| m == "win_send_data" && a == "中文\\测试"), "{log:?}");
     }
 
@@ -1777,16 +1787,25 @@ ATerm.Delay(10);
 <job id="main">
 <script language="JScript">
 WScript.Echo("js-count=" + ATerm.Count);
-WScript.Echo("js-buf=" + ATerm.CurrentWindow.GetBuffer(2));
+ATerm.StatusText = "js-buf=" + ATerm.CurrentWindow.GetBuffer(2);
 </script>
 <script language="VBScript">
-WScript.Echo "vb-status=" &amp; ATerm.StatusText
+WScript.Echo "vb-ok"
+ATerm.StatusText = ATerm.StatusText &amp; "|vb-status=" &amp; ATerm.StatusText
 </script>
 </job>
 </package>"#;
-        let (out, _log) = e2e("wsf", body);
+        let (out, log) = e2e("wsf", body);
         assert!(out.contains("js-count=2"), "{out}");
-        assert!(out.contains("js-buf=缓冲:2"), "{out}");
-        assert!(out.contains("vb-status=状态OK"), "{out}");
+        assert!(out.contains("vb-ok"), "{out}");
+        assert!(
+            log.iter().any(|(m, _, a)| m == "status_set" && a == "js-buf=缓冲:2"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|(m, _, a)| m == "status_set" && a == "状态OK|vb-status=状态OK"),
+            "{log:?}"
+        );
     }
 }
