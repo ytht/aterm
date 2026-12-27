@@ -28,6 +28,7 @@ A classic Telnet/SSH terminal client for traditional BBS, written in Rust.
 | 自动登录 | 按提示符匹配顺序发送账号/密码/附加命令 |
 | 多标签 | 多站点并行，右键标签关闭/属性，断线重连 |
 | 地址簿 | 分组管理、站点编辑，内置水木社区、枫林在线、日月光华、PTT 等常用站点 |
+| 脚本 | 菜单「脚本 → 执行脚本」运行 js / vbs / wsf（Windows 脚本宿主），可停止运行中的脚本，内建 ATerm 对象与 ATerm_OnHeartbeat 每秒心跳事件，见 [SCRIPTING.md](SCRIPTING.md) |
 
 ## 下载
 
@@ -53,7 +54,7 @@ cargo test
 - `Ctrl+Insert` 复制 · `Shift+Insert` 粘贴
 - 滚轮上/下 = 向 BBS 发送 PgUp/PgDn
 - `Ctrl+Shift+R` 断线重连 · `Ctrl+Shift+W` 关闭标签
-- `Ctrl+Shift+M` 按键宏全局开关
+- `Ctrl+Shift+M` 按键宏全局开关 · `Ctrl+Shift+T` 停止所有运行中的脚本
 
 ## 其他
 - 第一次鼠标悬停于IP地址时，会从远程下载IP数据库，用于显示IP所在地

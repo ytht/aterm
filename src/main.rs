@@ -8,6 +8,7 @@ mod geoip;
 mod gui;
 mod imgprev;
 mod net;
+mod script;
 mod term;
 mod uao;
 mod update;

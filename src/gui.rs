@@ -150,6 +150,8 @@ pub struct App {
     tab_closed: bool,
     /// 后台更新检查状态机（纯内存计时，每次启动重置）
     pub update: crate::update::UpdateChecker,
+    /// 脚本宿主（菜单「执行脚本」运行的 WSH 脚本与 ATerm 的通信通道）
+    pub script: crate::script::Host,
 }
 
 use crate::config::Proxy;
@@ -229,6 +231,7 @@ impl App {
             img_tip_rect: Rect::NOTHING,
             tab_closed: false,
             update: crate::update::UpdateChecker::with_proxy(update_proxy),
+            script: crate::script::Host::new(),
         };
         app.tray = create_tray();
         app.tabs.push(Tab::new(
@@ -454,6 +457,8 @@ impl App {
         let ctx = ui.ctx().clone();
         // 后台静默检查更新（30 分钟后首次）；发现新版本时仅在空闲弹窗，不打断用户操作
         self.update.tick(&ctx, &self.rt);
+        // 脚本请求（ATerm 内建对象的方法调用）在 UI 线程执行
+        crate::script::pump(self);
         if self.dlg == Dlg::None && self.props_tab.is_none() && self.update.should_prompt() {
             self.dlg = Dlg::Update;
         }
@@ -854,6 +859,27 @@ impl App {
                     c.send(Cmd::Close);
                 }
             }
+            ui.menu_button("脚本", |ui| {
+                if ui
+                    .button("执行脚本…")
+                    .on_hover_text("选择 js / vbs / wsf 脚本并执行（Windows 脚本宿主），内建 ATerm 对象")
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(p) = crate::script::pick_script_file() {
+                        crate::script::run_script(self, &p);
+                    }
+                }
+                let running = self.script.is_running();
+                if ui
+                    .add_enabled(running, egui::Button::new("停止脚本"))
+                    .on_hover_text("停止正在运行的脚本")
+                    .clicked()
+                {
+                    ui.close();
+                    crate::script::stop_all(self);
+                }
+            });
             ui.separator();
             if ui.button("关于").clicked() {
                 self.show_about = true;
@@ -1548,7 +1574,11 @@ impl App {
     }
 
     pub fn reconnect_active(&mut self) {
-        let idx = self.active;
+        self.reconnect_at(self.active);
+    }
+
+    /// 重连指定标签（脚本 Window.Reconnect 用）。
+    pub fn reconnect_at(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -1608,7 +1638,7 @@ impl App {
     }
 
     /// 键入/输入法文本 → 发送字节：按站点「输入内码转换」先转内码再按站点编码。
-    fn input_bytes(&self, site: &Site, text: &str) -> Vec<u8> {
+    pub(crate) fn input_bytes(&self, site: &Site, text: &str) -> Vec<u8> {
         match site.input_conv.source() {
             Some(from) => config::convert_input(text, from, site.encoding),
             None => {
@@ -1920,7 +1950,7 @@ impl App {
         }
     }
 
-    fn sel_text_of(&self, tab: &Tab) -> Option<String> {
+    pub(crate) fn sel_text_of(&self, tab: &Tab) -> Option<String> {
         let (a, b) = norm_sel(tab.sel_anchor, tab.sel_head)?;
         if a == b {
             return None;
@@ -2007,6 +2037,13 @@ impl App {
                         // 用取出的真实标签判断欢迎页（列表里此刻是占位）
                         let welcome = is_welcome_tab(tab.conn.is_none(), &tab.site.host);
                         self.close_tab_at(self.active, welcome);
+                        return true;
+                    }
+                }
+                K::T => {
+                    // Ctrl+Shift+T：结束所有运行中的脚本（没有则不做事）
+                    if m.shift {
+                        crate::script::stop_all(self);
                         return true;
                     }
                 }
