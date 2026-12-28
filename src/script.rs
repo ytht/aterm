@@ -198,6 +198,21 @@ pub fn run_script(app: &mut App, path: &str) {
 
 static RUN_SEQ: AtomicU32 = AtomicU32::new(1);
 
+/// 脚本临时运行根目录：exe 同目录下的固定子目录 `script_run`（避免 %TEMP% 随机目录，
+/// 便于用户把该目录加入杀软信任区）；exe 目录不可写时回退 `%TEMP%\aterm_script`。
+fn script_run_base() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let base = exe_dir.join("script_run");
+    if std::fs::create_dir_all(&base).is_ok() {
+        base
+    } else {
+        std::env::temp_dir().join("aterm_script")
+    }
+}
+
 fn gen_token() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -216,7 +231,7 @@ fn start_run(app: &App, src: &Path, ext: &str) -> Result<(), String> {
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("无法启动脚本服务：{e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("aterm_script_{}_{}", std::process::id(), seq));
+    let dir = script_run_base().join(format!("{}_{}", std::process::id(), seq));
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建临时目录：{e}"))?;
 
     let prelude = prelude_vbs(port, &token);
@@ -1372,8 +1387,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn esc_roundtrip() {
-        for s in [
+    fn script_run_base_is_fixed_dir() {
+        let base = script_run_base();
+        let name = base.file_name().unwrap_or_default().to_string_lossy().to_string();
+        assert!(
+            name == "script_run" || name == "aterm_script",
+            "unexpected base dir: {}",
+            base.display()
+        );
+        assert!(base.is_dir());
+    }
+
+    #[test]
+    fn esc_roundtrip() {        for s in [
             "hello",
             "中文状态\\路径",
             "line1\nline2\r\n",
