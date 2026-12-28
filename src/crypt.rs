@@ -44,7 +44,7 @@ pub fn encrypt(plain: &str) -> String {
     format!("{PREFIX}{}", b64_encode(&raw))
 }
 
-/// 解密 `enc:` 密文；非 `enc:` 开头视为旧版明文原样返回（兼容迁移）。
+/// 解密 `enc:` 密文；非 `enc:` 开头原样返回。
 /// 解密失败返回空串，绝不把密文当密码发出去。
 pub fn decrypt(stored: &str) -> String {
     let Some(rest) = stored.strip_prefix(PREFIX) else {
@@ -64,11 +64,6 @@ pub fn decrypt(stored: &str) -> String {
         Ok(plain) => String::from_utf8(plain.to_vec()).unwrap_or_default(),
         Err(_) => String::new(),
     }
-}
-
-/// 判断是否为新格式密文（供迁移检测用）。
-pub fn is_encrypted(s: &str) -> bool {
-    s.starts_with(PREFIX)
 }
 
 // ---------------------------------------------------------------- serde 适配
@@ -160,10 +155,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_plaintext_passthrough() {
+    fn plaintext_passthrough() {
         assert_eq!(decrypt("009009"), "009009");
-        assert!(!is_encrypted("009009"));
-        assert!(is_encrypted(&encrypt("x")));
     }
 
     #[test]

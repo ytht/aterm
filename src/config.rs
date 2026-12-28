@@ -259,8 +259,8 @@ pub struct Settings {
     pub groups: Vec<String>,
     #[serde(default)]
     pub proxies: Vec<Proxy>,
-    /// 按键宏列表：按顺序匹配触发序列（兼容旧版 F1..F12 表）。
-    #[serde(default, deserialize_with = "de_macros")]
+    /// 按键宏列表：按顺序匹配触发序列。
+    #[serde(default)]
     pub macros: Vec<Macro>,
     #[serde(default)]
     pub schemes: Vec<ColorScheme>,
@@ -376,62 +376,6 @@ fn default_macros() -> Vec<Macro> {
     ]
 }
 
-/// 兼容读取：新版是数组；旧版是 {"F1":{name,keys},...} 表，
-/// 迁移为「按 Fn 触发」的列表项（Fn 的 xterm 序列）。
-fn de_macros<'de, D>(d: D) -> Result<Vec<Macro>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = serde_json::Value::deserialize(d)?;
-    match v {
-        serde_json::Value::Array(_) => {
-            serde_json::from_value(v).map_err(serde::de::Error::custom)
-        }
-        serde_json::Value::Object(map) => {
-            let mut out = Vec::new();
-            for (k, item) in map {
-                let name = item
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let keys = item
-                    .get("keys")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if keys.is_empty() {
-                    continue;
-                }
-                // F1..F4 用 SS3 序列，F5..F12 用 CSI 序列
-                let trigger = match k.as_str() {
-                    "F1" => "^[[11~",
-                    "F2" => "^[[12~",
-                    "F3" => "^[[13~",
-                    "F4" => "^[[14~",
-                    "F5" => "^[[15~",
-                    "F6" => "^[[17~",
-                    "F7" => "^[[18~",
-                    "F8" => "^[[19~",
-                    "F9" => "^[[20~",
-                    "F10" => "^[[21~",
-                    "F11" => "^[[23~",
-                    "F12" => "^[[24~",
-                    _ => continue,
-                };
-                out.push(Macro {
-                    name,
-                    trigger: trigger.into(),
-                    keys,
-                    enabled: false,
-                });
-            }
-            Ok(out)
-        }
-        _ => Ok(Vec::new()),
-    }
-}
-
 impl Settings {
     pub fn scheme(&self) -> ColorScheme {
         self.schemes
@@ -477,32 +421,42 @@ pub fn config_path() -> PathBuf {
     exe_dir.join("config.json")
 }
 
-/// 旧版配置路径（%APPDATA%/ATerm/config.json），用于一次性迁移。
-fn legacy_config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|b| b.join("ATerm").join("config.json"))
+pub fn load() -> Settings {
+    load_from(&config_path())
 }
 
-pub fn load() -> Settings {
-    let path = config_path();
-    // 迁移：新路径不存在但旧路径存在时，复制过来
-    if !path.exists() {
-        if let Some(old) = legacy_config_path() {
-            if old.exists() {
-                let _ = std::fs::copy(&old, &path);
-            }
+/// 从指定路径加载配置。旧版本配置不做迁移兼容：原文件不删除，
+/// 重命名为 `config_old_<最后修改日期>.json`，本次使用默认配置。
+fn load_from(path: &std::path::Path) -> Settings {
+    let txt = std::fs::read_to_string(path).ok();
+    if let Some(t) = &txt {
+        if is_old_config(t) {
+            let target = old_config_path(path);
+            return match std::fs::rename(path, &target) {
+                Ok(_) => {
+                    eprintln!("检测到旧版本配置，已重命名为 {}", target.display());
+                    let s = Settings::default();
+                    let _ = save_to(path, &s);
+                    s
+                }
+                Err(e) => {
+                    eprintln!("检测到旧版本配置，但重命名失败({e})：{}", path.display());
+                    Settings::default()
+                }
+            };
         }
     }
-    let mut s = match std::fs::read_to_string(&path) {
-        Ok(txt) => match serde_json::from_str::<Settings>(&txt) {
+    let mut s = match txt {
+        Some(t) => match serde_json::from_str::<Settings>(&t) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("配置文件格式错误({e})，已使用默认配置：{}", path.display());
                 // 保留损坏原文，避免后续保存直接覆盖用户配置
-                let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+                let _ = std::fs::copy(path, path.with_extension("json.bak"));
                 Settings::default()
             }
         },
-        Err(_) => Settings::default(),
+        None => Settings::default(),
     };
     // 归一化：把站点引用到的分组补进 groups（保留用户创建的空分组）
     for site in &s.sites {
@@ -510,56 +464,94 @@ pub fn load() -> Settings {
             s.groups.push(site.group.clone());
         }
     }
-    // 迁移：旧版默认心跳 ^L(Ctrl+L) 会触发 BBS 刷屏，统一改为 ^@(NUL)
-    let mut migrated = false;
-    for site in s.sites.iter_mut() {
-        if site.keepalive_text == "^L" {
-            site.keepalive_text = "^@".to_string();
-            migrated = true;
-        }
-    }
-    // 清理：旧版遗留的无用字段（scrollback / font_family）检测到时立即保存移除
-    let raw = std::fs::read_to_string(&path).ok();
-    let json = raw.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
-    let obsolete = json
-        .as_ref()
-        .and_then(|v| v.as_object())
-        .map(|o| o.contains_key("scrollback") || o.contains_key("font_family"))
-        .unwrap_or(false);
-    // 迁移：旧版明文密码（无 enc: 前缀）或缺失版本号 → 重写为密文并写入版本号。
-    // 注意检查的是磁盘原文，因为反序列化后字段已是明文。
-    let plaintext_pass = json.as_ref().map(has_plaintext_pass).unwrap_or(false);
-    let version_old = json
-        .as_ref()
-        .and_then(|v| v.get("version"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0)
-        < CONFIG_VERSION as u64;
-    if migrated || obsolete || plaintext_pass || version_old {
-        s.version = CONFIG_VERSION;
-        let _ = save(&s);
-    }
     s
 }
 
-/// 递归检测 JSON 中是否有未加密的 pass 字段（值为非空且不以 enc: 开头）。
-fn has_plaintext_pass(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Object(map) => map.iter().any(|(k, val)| {
-            if k == "pass" {
-                if let Some(s) = val.as_str() {
-                    return !s.is_empty() && !crate::crypt::is_encrypted(s);
-                }
-            }
-            has_plaintext_pass(val)
-        }),
-        serde_json::Value::Array(items) => items.iter().any(has_plaintext_pass),
-        _ => false,
+/// 是否为旧版本配置（缺 version 字段或 version < CONFIG_VERSION）。
+fn is_old_config(txt: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) else {
+        return false; // 非法 JSON 走损坏配置分支
+    };
+    let ver = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
+    ver < CONFIG_VERSION as u64
+}
+
+/// 旧版本配置的改名目标：同目录 `config_old_<最后修改日期>.json`，
+/// 同名已存在时追加 `_2`、`_3`……
+fn old_config_path(path: &std::path::Path) -> PathBuf {
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let date = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(format_local_date)
+        .unwrap_or_else(|_| "unknown".to_string());
+    let base = format!("config_old_{date}");
+    let mut cand = dir.join(format!("{base}.json"));
+    let mut n = 2;
+    while cand.exists() {
+        cand = dir.join(format!("{base}_{n}.json"));
+        n += 1;
     }
+    cand
+}
+
+/// 把时间转为本地日期 `YYYYMMDD`。
+fn format_local_date(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 1601-01-01 至 1970-01-01 的秒数；FILETIME 单位为 100ns
+    let ft = (secs + 11_644_473_600) * 10_000_000;
+    #[repr(C)]
+    struct FileTime {
+        lo: u32,
+        hi: u32,
+    }
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        ms: u16,
+    }
+    unsafe extern "system" {
+        fn FileTimeToLocalFileTime(src: *const FileTime, dst: *mut FileTime) -> i32;
+        fn FileTimeToSystemTime(src: *const FileTime, dst: *mut SystemTime) -> i32;
+    }
+    let utc = FileTime {
+        lo: ft as u32,
+        hi: (ft >> 32) as u32,
+    };
+    let mut local = FileTime { lo: 0, hi: 0 };
+    let mut st = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        ms: 0,
+    };
+    unsafe {
+        if FileTimeToLocalFileTime(&utc, &mut local) == 0
+            || FileTimeToSystemTime(&local, &mut st) == 0
+        {
+            return "unknown".to_string();
+        }
+    }
+    format!("{:04}{:02}{:02}", st.year, st.month, st.day)
 }
 
 pub fn save(s: &Settings) -> std::io::Result<()> {
-    let path = config_path();
+    save_to(&config_path(), s)
+}
+
+fn save_to(path: &std::path::Path, s: &Settings) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -567,10 +559,10 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     // 原子写：先写临时文件再改名，避免崩溃/断电写坏配置
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, &data)?;
-    if std::fs::rename(&tmp, &path).is_err() {
+    if std::fs::rename(&tmp, path).is_err() {
         // rename 失败（如目标被占用）时退回直接覆盖
         let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&path, &data)?;
+        std::fs::write(path, &data)?;
     }
     Ok(())
 }
@@ -1036,20 +1028,48 @@ mod tests {
     }
 
     #[test]
-    fn macros_legacy_migration() {
-        // 旧版 F1..F12 表能迁移为触发式列表
-        let json = r#"{"macros":{"F6":{"name":"回帖","keys":"u^M"},"F2":{"name":"地址簿","keys":""}}}"#;
-        let s: Settings = serde_json::from_str(json).unwrap();
-        assert_eq!(s.macros.len(), 1);
-        assert_eq!(s.macros[0].trigger, "^[[17~");
-        assert_eq!(s.macros[0].keys, "u^M");
-        assert!(!s.macros[0].enabled);
-        // 新版数组格式正常读取
-        let json2 = r#"{"macros":[{"trigger":"^M","keys":"^M^M","enabled":true}]}"#;
-        let s2: Settings = serde_json::from_str(json2).unwrap();
-        assert_eq!(s2.macros.len(), 1);
-        assert!(s2.macros[0].enabled);
-        assert_eq!(s2.macros[0].trigger, "^M");
+    fn old_config_is_renamed_not_migrated() {
+        let dir = std::env::temp_dir().join(format!("aterm_cfg_old_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"sites":[{"name":"old"}]}"#).unwrap();
+        let s = load_from(&path);
+        // 旧版本配置不读取、不删除：原文件改名保留，新配置为默认值
+        assert_eq!(s.sites.len(), 5);
+        assert!(s.sites.iter().all(|x| x.name != "old"));
+        assert!(path.exists(), "应重新生成新版本 config.json");
+        let new_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(new_cfg["version"], CONFIG_VERSION);
+        let renamed: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("config_old_") && n.ends_with(".json"))
+            .collect();
+        assert_eq!(renamed.len(), 1, "{renamed:?}");
+        // 改名后的文件内容保持原样
+        let old = std::fs::read_to_string(dir.join(&renamed[0])).unwrap();
+        assert_eq!(old, r#"{"sites":[{"name":"old"}]}"#);
+        // 再次出现旧配置时，改名目标追加序号避免覆盖
+        std::fs::write(&path, r#"{"sites":[]}"#).unwrap();
+        let _ = load_from(&path);
+        let cnt = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config_old_"))
+            .count();
+        assert_eq!(cnt, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_config_detection() {
+        assert!(is_old_config(r#"{"sites":[]}"#));
+        assert!(is_old_config(r#"{"version":0}"#));
+        assert!(!is_old_config(r#"{"version":1,"sites":[]}"#));
+        assert!(!is_old_config("not json"));
     }
 
     #[test]
@@ -1109,13 +1129,5 @@ mod tests {
         assert_eq!(back.sites[0].autologin.pass, "MyPass123");
         assert_eq!(back.proxies[0].pass, "proxySecret");
         assert_eq!(back.version, CONFIG_VERSION);
-    }
-
-    #[test]
-    fn legacy_plaintext_password_still_readable() {
-        let json = r#"{"sites":[{"name":"a","host":"b","port":23,"proto":"Telnet","cols":80,"rows":24,"encoding":"Gbk","autologin":{"enabled":true,"user_prompt":"","user":"","pass_prompt":"","pass":"oldpass","after":"","post_connect":""}}],"proxies":[]}"#;
-        let s: Settings = serde_json::from_str(json).unwrap();
-        assert_eq!(s.sites[0].autologin.pass, "oldpass");
-        assert_eq!(s.version, 0);
     }
 }
