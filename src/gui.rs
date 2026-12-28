@@ -122,6 +122,8 @@ pub struct App {
     pub titlebar_icon_set: bool,
     /// 上一帧窗口是否最大化（最大化时字号自动 20，还原时恢复原字号）
     was_maximized: bool,
+    /// 上一帧窗口是否聚焦（失焦→聚焦时复位输入状态，见 tick）
+    was_focused: bool,
     /// 最大化前的字号（还原窗口时恢复）
     pre_max_font_size: f32,
     /// 按键宏全局开关（Ctrl+Shift+M 切换；仅本次运行有效，不写入设置文件）
@@ -216,6 +218,7 @@ impl App {
             center_wait_frames: 0,
             titlebar_icon_set: false,
             was_maximized: false,
+            was_focused: false,
             pre_max_font_size: 0.0,
             macros_global: true,
             tray: None,
@@ -490,6 +493,28 @@ impl App {
             self.quit_armed = true; // 跳过「仍有活动连接」二次确认
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        // 窗口失焦→重新聚焦时做一次输入状态复位：
+        // 系统锁屏/睡眠唤醒/会话切换后，winit 与 egui 的焦点、指针状态可能和窗口实际状态不同步
+        // （偶发「界面假死」：窗口操作正常，但悬停/点击/按键全无反应）。
+        // 这里强制重绘，并在 egui 仍认为有鼠标键按着（release 丢失）时清掉指针状态。
+        // 正常点击激活窗口时本帧会带 PointerButton 按下事件，不能清，否则激活点击会被吞掉。
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            ctx.request_repaint();
+            let press_now = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
+            });
+            if !press_now {
+                ctx.input_mut(|i| {
+                    if i.pointer.any_down() {
+                        i.pointer = Default::default();
+                    }
+                });
+            }
+        }
+        self.was_focused = focused;
         // 窗口最大化 → 字号自动 20、立刻生效；还原 → 恢复最大化前字号
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         if maximized != self.was_maximized {
@@ -772,7 +797,9 @@ impl App {
         let term_active = self.dlg == Dlg::None
             && self.props_tab.is_none()
             && (!widget_focus || term_focused || pointer_over_term);
-        if term_active && ctx.input(|i| i.focused) {
+        // 不再用 ctx.input(|i| i.focused) 门控：窗口失焦时 winit 本就不会产生键盘事件，
+        // 这层门控只会在 focused 标志陈旧（唤醒/恢复后未刷新）时把输入全部吞掉。
+        if term_active {
             self.feed(&ctx, &events, rect);
         } else if !self.macro_buf.is_empty() {
             // 离开终端时把挂起的前缀字节补发，避免丢键
